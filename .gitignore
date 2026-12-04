@@ -31,3 +31,9 @@ vapid-public-key.txt
 # Supabase CLI's local link/session cache (contains this machine's project link info,
 # not something to share via the repo)
 supabase/.temp/
+
+# סביבת בדיקה מקומית: נבנית מחדש ע"י scripts/build-test-env.mjs
+test-env/supabase/migrations/
+test-env/supabase/functions/
+test-env/supabase/.temp/
+test-env/supabase/.branches/
