@@ -120,3 +120,68 @@ test('הגשר לא משנה את הנתונים', async () => {
   }
   assert.equal(JSON.stringify(d), before);
 });
+
+// ---------- שלב 2: הצעות ----------
+
+const REF = 'office:approval:0001';
+
+test('propose_task: הצעה בשדות ש-aiApplyApproval קורא, בלי לגעת בנתונים', async () => {
+  const { parseBridgeRequest, buildProposal } = await load();
+  const d = db();
+  const before = JSON.stringify(d);
+  const pr = buildProposal(d, parseBridgeRequest({ op: 'propose_task', params: { ref: REF, text: 'לקבל ייפוי כוח חתום', due: '2026-12-08', caseId: 'cs-egged', priority: 'urgent' } }), TODAY);
+  assert.equal(pr.actionType, 'create_task');
+  assert.equal(pr.caseId, 'cs-egged');
+  assert.equal(pr.clientId, 'cl-leon');
+  assert.equal(pr.risk, 'low');
+  assert.deepEqual(pr.payload, { _origin: 'office', _ref: REF, text: 'לקבל ייפוי כוח חתום', due: '2026-12-08', caseId: 'cs-egged', priority: 'urgent', notes: '' });
+  assert.equal(JSON.stringify(d), before);
+});
+
+test('propose_deadline: תאריך שעבר, תאריך לא קיים ושעה שבורה נדחים', async () => {
+  const { parseBridgeRequest, buildProposal, BridgeInputError } = await load();
+  const bp = (params) => buildProposal(db(), parseBridgeRequest({ op: 'propose_deadline', params: { ref: REF, title: 'הגשת תגובה', ...params } }), TODAY);
+  assert.equal(bp({ date: '2026-12-15', time: '09:30', caseId: 'cs-egged' }).actionType, 'create_deadline');
+  for (const bad of [{ date: '2026-12-01' }, { date: '2026-02-30' }, { date: '15.12.2026' }, { date: '2026-12-15', time: '25:00' }]) {
+    assert.throws(() => bp(bad), BridgeInputError, JSON.stringify(bad));
+  }
+});
+
+test('הצעה לתיק שלא קיים נדחית', async () => {
+  const { parseBridgeRequest, buildProposal, BridgeInputError } = await load();
+  assert.throws(() => buildProposal(db(), parseBridgeRequest({ op: 'propose_diary', params: { ref: REF, caseId: 'nope', text: 'x' } }), TODAY), BridgeInputError);
+  assert.throws(() => buildProposal(db(), parseBridgeRequest({ op: 'propose_diary', params: { ref: REF, text: 'x' } }), TODAY), BridgeInputError);
+});
+
+test('ref חובה ובפורמט סגור', async () => {
+  const { parseBridgeRequest, buildProposal, BridgeInputError } = await load();
+  for (const ref of [undefined, 'short', 'a b c d e f g h', '<script>alert(1)</script>']) {
+    assert.throws(() => buildProposal(db(), parseBridgeRequest({ op: 'propose_task', params: { ref, text: 'x' } }), TODAY), BridgeInputError, String(ref));
+  }
+});
+
+test('propose_file: סוג, גודל, קטגוריה ושם קובץ בטוח', async () => {
+  const { parseBridgeRequest, buildProposal, BridgeInputError, MAX_FILE_BYTES } = await load();
+  const pdf = Buffer.from('%PDF-1.4 test').toString('base64');
+  const bp = (params) => buildProposal(db(), parseBridgeRequest({ op: 'propose_file', params: { ref: REF, caseId: 'cs-egged', name: 'ייפוי כוח/חתום.pdf', mime: 'application/pdf', contentBase64: pdf, ...params } }), TODAY);
+  const pr = bp({});
+  assert.equal(pr.actionType, 'file_document');
+  assert.equal(pr.payload.name, 'ייפוי כוח_חתום.pdf');
+  assert.equal(pr.payload.cat, 'אחר');
+  assert.equal(pr.file.base64, pdf);
+  assert.equal(pr.payload.filePath, undefined, 'הנתיב נקבע רק אחרי ההעלאה, בשרת');
+  assert.throws(() => bp({ mime: 'application/x-msdownload' }), BridgeInputError);
+  assert.throws(() => bp({ category: 'משהו' }), BridgeInputError);
+  assert.throws(() => bp({ contentBase64: 'not base64!' }), BridgeInputError);
+  assert.throws(() => bp({ contentBase64: Buffer.alloc(MAX_FILE_BYTES + 1).toString('base64') }), BridgeInputError);
+});
+
+test('הצעה לא רצה דרך runBridgeOp, ו-proposal_status מקבל רק refs תקינים', async () => {
+  const { parseBridgeRequest, runBridgeOp, parseStatusRefs, BridgeInputError } = await load();
+  assert.throws(() => runBridgeOp(db(), parseBridgeRequest({ op: 'propose_task', params: { ref: REF, text: 'x' } }), TODAY), BridgeInputError);
+  assert.deepEqual(parseStatusRefs(parseBridgeRequest({ op: 'proposal_status', params: { refs: [REF, REF] } })), [REF]);
+  for (const refs of [[], 'x', ['bad ref'], Array(51).fill(REF)]) {
+    assert.throws(() => parseStatusRefs(parseBridgeRequest({ op: 'proposal_status', params: { refs } })), BridgeInputError);
+  }
+  assert.throws(() => parseBridgeRequest({ op: 'propose_task', params: { ref: REF, text: 'x', officeId: 'other' } }), BridgeInputError);
+});

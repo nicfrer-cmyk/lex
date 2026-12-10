@@ -1,7 +1,8 @@
 // הגשר ל"המשרד" (חדר הסוכנים החיצוני): הלוגיקה הטהורה.
 //
-// שלב 1 = קריאה בלבד. אין כאן אף פעולה שכותבת, ואין דרך להוסיף אחת דרך הבקשה:
-// רשימת הפעולות סגורה (BRIDGE_OPS), וכל פרמטר נבדק.
+// שלב 1 = קריאה. שלב 2 = הצעות בלבד: פעולת propose_* לא נוגעת ב-CRM. היא בונה הצעה
+// שנשמרת ב-ai_approvals, ומוחלת רק כשעורך הדין מאשר אותה בדפדפן (aiApplyApproval,
+// דרך saveDB הבטוח). רשימת הפעולות סגורה (BRIDGE_OPS), וכל פרמטר נבדק.
 //
 // עקרונות:
 //  • המשרד (office_id) לעולם לא מגיע מהבקשה. הוא קבוע בסוד של הפונקציה (index.ts).
@@ -12,7 +13,9 @@
 
 import type { CrmDb, CrmCase, CrmClient } from './db.ts';
 
-export const BRIDGE_OPS = ['find_clients', 'find_cases', 'get_case', 'list_deadlines', 'list_docs'] as const;
+export const READ_OPS = ['find_clients', 'find_cases', 'get_case', 'list_deadlines', 'list_docs'] as const;
+export const PROPOSE_OPS = ['propose_task', 'propose_deadline', 'propose_diary', 'propose_file'] as const;
+export const BRIDGE_OPS = [...READ_OPS, ...PROPOSE_OPS, 'proposal_status'] as const;
 export type BridgeOp = (typeof BRIDGE_OPS)[number];
 
 export class BridgeInputError extends Error {}
@@ -58,6 +61,11 @@ export function parseBridgeRequest(body: unknown): BridgeRequest {
     get_case: ['id'],
     list_deadlines: ['days', 'caseId'],
     list_docs: ['caseId'],
+    propose_task: ['ref', 'text', 'due', 'caseId', 'priority', 'notes', 'reason'],
+    propose_deadline: ['ref', 'title', 'date', 'time', 'caseId', 'notes', 'reason'],
+    propose_diary: ['ref', 'caseId', 'text', 'reason'],
+    propose_file: ['ref', 'caseId', 'name', 'category', 'notes', 'mime', 'contentBase64', 'reason'],
+    proposal_status: ['refs'],
   };
   const extra = Object.keys(params).filter((k) => !allowed[op as BridgeOp].includes(k));
   if (extra.length) throw new BridgeInputError(`פרמטרים לא מוכרים: ${extra.join(', ')}`);
@@ -97,6 +105,12 @@ function caseView(c: CrmCase, db: CrmDb) {
 export function runBridgeOp(db: CrmDb, req: BridgeRequest, today: string): unknown {
   const p = req.params;
   switch (req.op) {
+    case 'propose_task':
+    case 'propose_deadline':
+    case 'propose_diary':
+    case 'propose_file':
+    case 'proposal_status':
+      throw new BridgeInputError('פעולת הצעה לא רצה כאן (buildProposal / parseStatusRefs)');
     case 'find_clients': {
       const q = str(p.q, MAX_Q, 'q', true);
       const all = db.clients.filter((c) => matches(q, c.name, c.phone, c.email));
@@ -151,3 +165,139 @@ function addDays(iso: string, days: number): string {
   dt.setUTCDate(dt.getUTCDate() + days);
   return dt.toISOString().slice(0, 10);
 }
+
+// ---------- שלב 2: הצעות ----------
+
+export const isProposeOp = (op: BridgeOp): op is (typeof PROPOSE_OPS)[number] => (PROPOSE_OPS as readonly string[]).includes(op);
+
+/** קבצים שאפשר לתייק, וגודל מרבי אחרי פענוח. */
+export const FILE_MIMES: Record<string, string> = {
+  'application/pdf': 'pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/msword': 'doc',
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+};
+export const MAX_FILE_BYTES = 10 * 1024 * 1024;
+export const DOC_CATEGORIES = ['תביעות וכתבי בי דין', 'התראות ומכתבים', 'חוזים ונספחים', 'פסקי דין', 'ראיות', 'אחר'];
+const TASK_PRIORITIES = ['urgent', 'normal', 'low'];
+
+export type Proposal = {
+  ref: string;
+  actionType: 'create_task' | 'create_deadline' | 'add_diary_entry' | 'file_document';
+  label: string;
+  risk: 'low' | 'medium';
+  reason: string;
+  caseId: string | null;
+  clientId: string | null;
+  payload: Record<string, unknown>;
+  file?: { name: string; ext: string; mime: string; base64: string };
+};
+
+const REF_RE = /^[A-Za-z0-9:_-]{8,80}$/;
+
+function isoDate(v: unknown, field: string, required: boolean, notBefore?: string): string {
+  const d = str(v, 10, field, required);
+  if (!d) return '';
+  const ok = /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(Date.parse(d + 'T00:00:00Z')) && new Date(d + 'T00:00:00Z').toISOString().slice(0, 10) === d;
+  if (!ok) throw new BridgeInputError(`${field} חייב להיות תאריך בפורמט YYYY-MM-DD`);
+  if (notBefore && d < notBefore) throw new BridgeInputError(`${field} כבר עבר`);
+  return d;
+}
+
+function caseRef(db: CrmDb, v: unknown, required: boolean): CrmCase | null {
+  const id = str(v, 64, 'caseId', required);
+  if (!id) return null;
+  const c = db.cases.find((x) => x.id === id);
+  if (!c) throw new BridgeInputError('התיק לא נמצא ב-LexTrack');
+  return c;
+}
+
+const short = (t: string, n = 60) => (t.length > n ? t.slice(0, n - 1) + '…' : t);
+const safeName = (t: string) => t.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/\s+/g, ' ').trim();
+
+/**
+ * בונה הצעה מבקשת propose_*. טהור: לא כותב כלום. ה-office_id, ה-insert ל-ai_approvals
+ * וההעלאה ל-Storage קורים ב-index.ts. השדות ב-payload הם בדיוק מה ש-aiApplyApproval קורא.
+ */
+export function buildProposal(db: CrmDb, req: BridgeRequest, today: string): Proposal {
+  const p = req.params;
+  const ref = str(p.ref, 80, 'ref', true);
+  if (!REF_RE.test(ref)) throw new BridgeInputError('ref חייב להיות 8–80 תווים: אותיות לטיניות, ספרות, -, _ או :');
+  const reason = str(p.reason, 300, 'reason') || 'הצעה של סוכן ב"המשרד"';
+  const base = { _origin: 'office', _ref: ref };
+
+  switch (req.op) {
+    case 'propose_task': {
+      const text = str(p.text, 500, 'text', true);
+      const c = caseRef(db, p.caseId, false);
+      const priority = str(p.priority, 10, 'priority') || 'normal';
+      if (!TASK_PRIORITIES.includes(priority)) throw new BridgeInputError(`priority חייב להיות אחד מ: ${TASK_PRIORITIES.join(', ')}`);
+      const due = isoDate(p.due, 'due', false);
+      return {
+        ref, actionType: 'create_task', risk: 'low', reason,
+        label: `"המשרד": משימה חדשה: ${short(text)}`,
+        caseId: c?.id ?? null, clientId: c?.client ?? null,
+        payload: { ...base, text, due, caseId: c?.id ?? '', priority, notes: str(p.notes, 2000, 'notes') },
+      };
+    }
+    case 'propose_deadline': {
+      const title = str(p.title, 200, 'title', true);
+      const date = isoDate(p.date, 'date', true, today);
+      const time = str(p.time, 5, 'time');
+      if (time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new BridgeInputError('time חייב להיות HH:MM');
+      const c = caseRef(db, p.caseId, false);
+      return {
+        ref, actionType: 'create_deadline', risk: 'medium', reason,
+        label: `"המשרד": מועד ${date.split('-').reverse().join('/')}: ${short(title)}`,
+        caseId: c?.id ?? null, clientId: c?.client ?? null,
+        payload: { ...base, title, date, time, caseId: c?.id ?? '', notes: str(p.notes, 2000, 'notes') },
+      };
+    }
+    case 'propose_diary': {
+      const c = caseRef(db, p.caseId, true) as CrmCase;
+      const text = str(p.text, 2000, 'text', true);
+      return {
+        ref, actionType: 'add_diary_entry', risk: 'low', reason,
+        label: `"המשרד": רישום ביומן התיק ${short(c.name, 40)}`,
+        caseId: c.id, clientId: c.client ?? null,
+        payload: { ...base, caseId: c.id, text },
+      };
+    }
+    case 'propose_file': {
+      const c = caseRef(db, p.caseId, true) as CrmCase;
+      const mime = str(p.mime, 100, 'mime', true);
+      const ext = FILE_MIMES[mime];
+      if (!ext) throw new BridgeInputError('סוג קובץ לא נתמך (PDF, Word, JPG, PNG)');
+      const b64 = str(p.contentBase64, Math.ceil(MAX_FILE_BYTES / 3) * 4 + 4, 'contentBase64', true);
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) throw new BridgeInputError('contentBase64 לא תקין');
+      const bytes = Math.floor((b64.length * 3) / 4) - (b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0);
+      if (bytes < 1 || bytes > MAX_FILE_BYTES) throw new BridgeInputError('הקובץ ריק או גדול מ-10MB');
+      const category = str(p.category, 60, 'category') || 'אחר';
+      if (!DOC_CATEGORIES.includes(category)) throw new BridgeInputError(`category חייב להיות אחד מ: ${DOC_CATEGORIES.join(', ')}`);
+      let name = safeName(str(p.name, 160, 'name', true)).replace(/\.[A-Za-z0-9]{1,5}$/, '');
+      if (!name) throw new BridgeInputError('חסר name');
+      name = `${name}.${ext}`;
+      return {
+        ref, actionType: 'file_document', risk: 'medium', reason,
+        label: `"המשרד": תיוק "${short(name, 50)}" בתיק ${short(c.name, 40)}`,
+        caseId: c.id, clientId: c.client ?? null,
+        payload: { ...base, caseId: c.id, name, cat: category, notes: str(p.notes, 2000, 'notes'), ext, mime, bytes },
+        file: { name, ext, mime, base64: b64 },
+      };
+    }
+    default:
+      throw new BridgeInputError('לא פעולת הצעה');
+  }
+}
+
+/** proposal_status: עד 50 מזהי ref. */
+export function parseStatusRefs(req: BridgeRequest): string[] {
+  const refs = req.params.refs;
+  if (!Array.isArray(refs) || !refs.length || refs.length > 50) throw new BridgeInputError('refs חייב להיות רשימה של 1–50 מזהים');
+  for (const r of refs) if (typeof r !== 'string' || !REF_RE.test(r)) throw new BridgeInputError('ref לא תקין ברשימה');
+  return [...new Set(refs as string[])];
+}
+
+/** הדלי של docs.ext שהמסכים של LexTrack מכירים (getExt ב-app.js). */
+export const docExtBucket = (ext: string) => (ext === 'pdf' ? 'pdf' : ext === 'doc' || ext === 'docx' ? 'doc' : 'img');

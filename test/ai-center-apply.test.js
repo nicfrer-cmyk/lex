@@ -352,3 +352,33 @@ test('StatusChip ו-RiskBadge כוללים טקסט ולא רק צבע', () => {
     assert.ok(/[֐-׿]/.test(app.RiskBadge(r)), `${r} חייב טקסט עברי`);
   }
 });
+
+test('file_document (הצעה מ"המשרד"): נרשם כמו saveDoc, ולא פעמיים', async () => {
+  const app = loadBoth();
+  const db = freshDb(app);
+  db.cases.push({ id: 'case1', name: 'אגד', client: 'cl1', diary: [] });
+  const a = {
+    action_type: 'file_document', source: 'office',
+    proposed_payload: { _origin: 'office', _ref: 'office:1234567', caseId: 'case1', name: 'ייפוי כוח חתום.pdf', cat: 'אחר', notes: '', filePath: '00000000-0000-4000-a000-000000000001/documents/abc-x' },
+  };
+  await app.aiApplyApproval(a);
+  assert.equal(db.docs.length, 1);
+  const d = db.docs[0];
+  assert.equal(d.caseId, 'case1');
+  assert.equal(d.ext, 'pdf');
+  assert.match(d.date, HE_DATE);
+  assert.equal(d.filePath, a.proposed_payload.filePath);
+  assert.equal(d._ref, undefined, 'מפתחות פנימיים לא נכנסים ל-CRM');
+  await app.aiApplyApproval(a);
+  assert.equal(db.docs.length, 1, 'אישור חוזר לא מתייק פעמיים');
+});
+
+test('file_document: נתיב מחוץ לתיקיית המסמכים נדחה', async () => {
+  const app = loadBoth();
+  const db = freshDb(app);
+  db.cases.push({ id: 'case1', name: 'אגד', client: '', diary: [] });
+  for (const filePath of ['../etc/passwd', 'other/documents/x', '00000000-0000-4000-a000-000000000001/documents/../x/y']) {
+    await assert.rejects(() => app.aiApplyApproval({ action_type: 'file_document', proposed_payload: { caseId: 'case1', name: 'x.pdf', filePath } }));
+  }
+  assert.equal(db.docs.length, 0);
+});

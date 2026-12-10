@@ -571,7 +571,9 @@ function ApprovalCard(a) {
   // הוא לא נתון של הפעולה, ואין סיבה שעורך הדין יראה אותו בתצוגת ה-payload.
   const raw = a.edited_payload || a.proposed_payload || {};
   const payload = {};
-  for (const k of Object.keys(raw)) if (k !== '_content') payload[k] = raw[k];
+  // מפתחות שמתחילים ב-_ הם פנימיים (_content ללולאת הלמידה, _origin/_ref של "המשרד").
+  for (const k of Object.keys(raw)) if (!k.startsWith('_')) payload[k] = raw[k];
+  const fromOffice = a.source === 'office';
   const isCritical = a.risk_level === 'critical';
   const content = raw._content || a.proposed_content || payload.body || payload.text || '';
 
@@ -581,6 +583,7 @@ function ApprovalCard(a) {
         <div class="ai-approval-title">${escapeHtml(a.action_label || a.action_type)}</div>
         <div class="ai-approval-sub">
           ${RiskBadge(a.risk_level)}
+          ${fromOffice ? ' · הוצע ב"המשרד"' : ''}
           ${matter ? ` · תיק: ${escapeHtml(matter)}` : ''}
           ${client ? ` · לקוח: ${escapeHtml(client)}` : ''}
           · ${aiRelTime(a.requested_at)}
@@ -603,7 +606,8 @@ function ApprovalCard(a) {
 
     <div class="ai-approval-actions">
       <button class="btn btn-success" onclick="aiApproveAndApply('${a.id}')">✓ אשר ובצע</button>
-      <button class="btn" onclick="aiReturnToAgent('${a.id}')">↩ החזר לסוכן עם הנחיה</button>
+      ${fromOffice ? '' : `<button class="btn" onclick="aiReturnToAgent('${a.id}')">↩ החזר לסוכן עם הנחיה</button>`}
+      ${fromOffice && a.action_type === 'file_document' && raw.filePath ? `<button class="btn btn-sm" onclick="aiOpenProposedFile('${a.id}')">פתח את הקובץ</button>` : ''}
       <button class="btn btn-danger" onclick="aiRejectApproval('${a.id}')">✗ דחה</button>
       ${a.run_id ? `<button class="btn btn-sm" onclick="aiOpenRun('${a.run_id}')">הצג את ההרצה</button>` : ''}
     </div>
@@ -849,6 +853,25 @@ async function aiApplyApproval(a) {
       return { message: `הליד נוקד ${l.score}/100` };
     }
 
+    case 'file_document': {
+      // הצעה מ"המשרד" (office-bridge): הקובץ כבר הועלה ל-Storage של המשרד, וכאן רק
+      // נרשמת שורת המסמך, באותם שדות ש-saveDoc כותב (app.js).
+      const c = db.cases.find(x => x.id === p.caseId);
+      if (!c) throw new Error('התיק לא נמצא');
+      if (!/^[0-9a-f-]{36}\/documents\/[^/]+$/i.test(String(p.filePath || ''))) throw new Error('נתיב הקובץ לא תקין');
+      if (!db.docs) db.docs = [];
+      if (db.docs.some(d => d.filePath === p.filePath)) return { message: 'המסמך כבר מתויק' };
+      const name = String(p.name || 'מסמך');
+      db.docs.unshift({
+        id: uid(), name, cat: String(p.cat || 'אחר'), caseId: c.id,
+        notes: String(p.notes || ''), date: new Date().toLocaleDateString('he-IL'),
+        ext: getExt(name), filePath: p.filePath, origName: name,
+      });
+      saveDB();
+      if (typeof renderDocs === 'function' && currentPanel === 'docs') renderDocs();
+      return { message: 'המסמך תויק בתיק' };
+    }
+
     case 'draft_legal_document': {
       const path = await aiSaveDraftDocx(a, p);
       return { message: 'הטיוטה נשמרה במסמכי התיק', path: path };
@@ -937,6 +960,29 @@ async function aiSaveDraftDocx(a, p) {
   return filePath;
 }
 
+/** פתיחת קובץ שהוצע לתיוק, לפני האישור. */
+async function aiOpenProposedFile(id) {
+  try {
+    const { data: a, error } = await aiSb().from('ai_approvals').select('proposed_payload').eq('id', id).single();
+    if (error) throw error;
+    const p = a.proposed_payload || {};
+    await Platform.openFile(p.filePath, p.name);
+  } catch (e) {
+    notify('שגיאה: ' + e.message);
+  }
+}
+
+/** הצעת תיוק שנדחתה: הקובץ שהועלה מראש לא נשאר יתום ב-Storage. */
+async function aiDropProposedFile(id) {
+  try {
+    const { data: a } = await aiSb().from('ai_approvals').select('source, action_type, status, proposed_payload').eq('id', id).maybeSingle();
+    const path = a && a.proposed_payload && a.proposed_payload.filePath;
+    if (a && a.source === 'office' && a.action_type === 'file_document' && a.status === 'rejected' && path) {
+      await aiSb().storage.from('documents').remove([path]);
+    }
+  } catch (e) { /* הדחייה עצמה כבר נשמרה */ }
+}
+
 async function aiRejectApproval(id) {
   const reason = await aiPrompt('סיבת הדחייה (אופציונלי):', '');
   if (reason === null) return;
@@ -944,6 +990,7 @@ async function aiRejectApproval(id) {
     await aiUpdateChecked('ai_approvals', {
       status: 'rejected', rejected_at: new Date().toISOString(), rejection_reason: reason || null,
     }, q => q.eq('id', id).eq('status', 'pending'), AI_APPROVER_ONLY);
+    await aiDropProposedFile(id);
     notify('הפעולה נדחתה');
   } catch (e) {
     notify('שגיאה: ' + e.message);
