@@ -22,13 +22,27 @@ const MAX_BODY = 8 * 1024;
 const reply = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
 
+// הגבלת קצב (לכל מופע של הפונקציה): עד 120 בקשות בדקה, ועד 10 ניסיונות עם סוד שגוי בדקה.
+// הקורא היחיד הוא השרת של "המשרד", כך שזה לא מגביל שימוש רגיל, ומאט ניצול של סוד שדלף או ניחושים.
+const RATE = { windowMs: 60_000, max: 120, maxBadAuth: 10 };
+const hits: number[] = [];
+const badAuth: number[] = [];
+function overLimit(list: number[], max: number, now: number): boolean {
+  while (list.length && now - list[0] > RATE.windowMs) list.shift();
+  return list.length >= max;
+}
+
 Deno.serve(async (req) => {
   if (req.method !== 'POST') return reply({ error: 'method_not_allowed' }, 405);
   if (SECRET.length < 32 || !/^[0-9a-f-]{36}$/i.test(OFFICE_ID)) return reply({ error: 'bridge_not_configured' }, 503);
+  const now = Date.now();
+  if (overLimit(hits, RATE.max, now) || overLimit(badAuth, RATE.maxBadAuth, now)) return reply({ error: 'rate_limited' }, 429);
+  hits.push(now);
 
   const sb = admin();
   const given = req.headers.get('x-bridge-secret') || '';
   if (!timingSafeEqual(given, SECRET)) {
+    badAuth.push(now);
     await audit(sb, { officeId: OFFICE_ID, actorType: 'webhook', action: 'office_bridge.unauthorized', severity: 'security', req });
     return reply({ error: 'unauthorized' }, 401);
   }

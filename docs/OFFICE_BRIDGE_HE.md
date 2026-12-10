@@ -43,7 +43,9 @@ $env:OFFICE_BRIDGE_SECRET = "<אותו סוד>"; node scripts/check-office-bridg
 
 בסביבה: "משרד בדיקה" עם הלקוח "לאון בדיקה", התיק "אגד" ועוד תיק, ומשרד שני לבדיקת בידוד.
 
-## לפני ענן (לא בשלב 1)
-- משרד בדיקה בפרויקט הענן, ורק אחריו המשרד האמיתי.
-- `supabase secrets set OFFICE_BRIDGE_SECRET=... OFFICE_BRIDGE_OFFICE_ID=...` ופריסה עם `--no-verify-jwt`.
-- הגבלת קצב לגשר.
+## בענן (נפרס 10.12.2026)
+- נפרס לפרויקט `yarin-law` עם `--no-verify-jwt`, ומכוון למשרד האמיתי של ירין (לפי החלטתו, בלי שלב משרד בדיקה).
+- הסודות `OFFICE_BRIDGE_SECRET` ו־`OFFICE_BRIDGE_OFFICE_ID` ב־Supabase secrets. עותק של הסוד נשמר רק אצל ירין (`~/.ashwal-office/lextrack-bridge-prod.env`) ובכספת של "המשרד".
+- הגבלת קצב לכל מופע: עד 120 בקשות בדקה, ועד 10 ניסיונות עם סוד שגוי בדקה (429).
+- החלפת סוד: יוצרים סוד חדש, `supabase secrets set`, ומעדכנים אותו בדף החיבורים של "המשרד".
+- ניתוק מיידי: `supabase functions delete office-bridge --project-ref syxutnwbpjsvzlwfpvyc`, או החלפת הסוד.
