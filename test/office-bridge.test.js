@@ -306,3 +306,57 @@ test('approve_proposal: תיוק מסמך, משימה ויומן; סוג לא מ
   assert.equal(d.cases[0].diary.at(-1).text, 'שיחה');
   assert.throws(() => applyOfficeProposal(d, 'send_email', {}), BridgeInputError);
 });
+
+test('propose_case_status: סטטוס תיק בהוראת ירין. רק סטטוסים מהטופס, לא אותו סטטוס, ונאמנות כמו במסך התיק', async () => {
+  const { buildProposal, parseBridgeRequest, BridgeInputError, OFFICE_APPLY_TYPES } = await load();
+  const d = db();
+  const req = (params) => parseBridgeRequest({ op: 'propose_case_status', params: { ref: 'office:status:0001', ...params } });
+  const pr = buildProposal(d, req({ caseId: 'cs-egged', status: 'closed', reason: 'ירין: התיק לא רלוונטי' }), TODAY);
+  assert.equal(pr.actionType, 'update_case_status');
+  assert.equal(pr.caseId, 'cs-egged');
+  assert.equal(pr.clientId, 'cl-leon');
+  assert.deepEqual({ status: pr.payload.status, from: pr.payload.from }, { status: 'closed', from: 'active' });
+  assert.match(pr.label, /אגד: פעיל ← סגור/);
+  assert.ok(OFFICE_APPLY_TYPES.includes('update_case_status'));
+  assert.throws(() => buildProposal(d, req({ caseId: 'cs-egged', status: 'deleted' }), TODAY), BridgeInputError);
+  assert.throws(() => buildProposal(d, req({ caseId: 'cs-closed', status: 'closed' }), TODAY), /כבר במצב "סגור"/);
+  assert.throws(() => buildProposal(d, req({ caseId: 'nope', status: 'closed' }), TODAY), /התיק לא נמצא/);
+  assert.throws(() => parseBridgeRequest({ op: 'propose_case_status', params: { ref: 'office:status:0001', caseId: 'cs-egged', status: 'closed', stage: 'x' } }), /לא מוכרים/);
+  // יתרת נאמנות: הפקדה 1,000, הוצאה 300, סימון 200 (לא מזיז את היתרה) = 700
+  d.trustTransactions = [
+    { id: 't1', caseId: 'cs-egged', type: 'deposit', amount: 1000, status: 'posted' },
+    { id: 't2', caseId: 'cs-egged', type: 'expense', amount: 300 },
+    { id: 't3', caseId: 'cs-egged', type: 'earmark', amount: 200 },
+    { id: 't4', caseId: 'cs-egged', type: 'deposit', amount: 999, status: 'reversed' },
+  ];
+  assert.throws(() => buildProposal(d, req({ caseId: 'cs-egged', status: 'closed' }), TODAY), /700/);
+  const ok = buildProposal(d, req({ caseId: 'cs-egged', status: 'closed', trustNote: 'הוחזרה ללקוח' }), TODAY);
+  assert.equal(ok.payload.trustNote, 'הוחזרה ללקוח');
+  // סטטוס שאינו סגירה לא נבדק מול הנאמנות
+  assert.equal(buildProposal(d, req({ caseId: 'cs-egged', status: 'pending' }), TODAY).payload.status, 'pending');
+});
+
+test('approve_proposal: סגירה, פתיחה מחדש ונאמנות, כמו saveCase', async () => {
+  const { applyOfficeProposal, BridgeInputError } = await load();
+  const d = db();
+  const now = new Date('2026-12-11T20:30:00Z');
+  const r = applyOfficeProposal(d, 'update_case_status', { caseId: 'cs-egged', status: 'closed' }, now);
+  const c = d.cases.find((x) => x.id === 'cs-egged');
+  assert.equal(r.message, 'התיק נסגר');
+  assert.equal(c.status, 'closed');
+  assert.equal(c.closedAt, now.toISOString());
+  assert.equal(c.trustCloseNote, '');
+  assert.match(c.diary.at(-1).text, /מ"פעיל" ל"סגור"/);
+  assert.equal(applyOfficeProposal(d, 'update_case_status', { caseId: 'cs-egged', status: 'closed' }).message, 'התיק כבר במצב "סגור"');
+  applyOfficeProposal(d, 'update_case_status', { caseId: 'cs-egged', status: 'active' }, now);
+  assert.equal(c.status, 'active');
+  assert.equal(c.closedAt, null);
+  // הופקד כסף בין ההצעה לאישור: בלי הסבר לא נסגר, ושום דבר לא משתנה
+  d.trustTransactions = [{ id: 't1', caseId: 'cs-egged', type: 'deposit', amount: 500 }];
+  assert.throws(() => applyOfficeProposal(d, 'update_case_status', { caseId: 'cs-egged', status: 'closed' }), BridgeInputError);
+  assert.equal(c.status, 'active');
+  applyOfficeProposal(d, 'update_case_status', { caseId: 'cs-egged', status: 'closed', trustNote: 'מיועדת להוצאה עתידית' }, now);
+  assert.equal(c.trustCloseNote, 'מיועדת להוצאה עתידית');
+  assert.throws(() => applyOfficeProposal(d, 'update_case_status', { caseId: 'cs-egged', status: 'gone' }), /סטטוס לא מוכר/);
+  assert.throws(() => applyOfficeProposal(d, 'update_case_status', { caseId: 'nope', status: 'closed' }), /התיק לא נמצא/);
+});

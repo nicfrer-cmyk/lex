@@ -15,7 +15,8 @@ import type { CrmDb, CrmCase, CrmClient } from './db.ts';
 
 // client_details: כרטיס לקוח מלא (כולל ת"ז, כתובת והערות). במשרד רק אורי, ורק בפקודה של ירין מהמספר האישי שלו.
 export const READ_OPS = ['find_clients', 'find_cases', 'get_case', 'list_deadlines', 'list_docs', 'client_details'] as const;
-export const PROPOSE_OPS = ['propose_task', 'propose_deadline', 'propose_diary', 'propose_file', 'propose_client', 'propose_case'] as const;
+// propose_case_status: שינוי סטטוס תיק (פעיל/דחוף/ממתין/סגור) בהוראה של ירין (החלטה 11.12.2026). לא מחיקה.
+export const PROPOSE_OPS = ['propose_task', 'propose_deadline', 'propose_diary', 'propose_file', 'propose_client', 'propose_case', 'propose_case_status'] as const;
 // approve_proposal: ירין אישר בוואטסאפ ("מאשר") הצעה של "המשרד", והגשר מבצע אותה ב-LexTrack בעצמו (החלטה 11.12.2026).
 export const BRIDGE_OPS = [...READ_OPS, ...PROPOSE_OPS, 'proposal_status', 'approve_proposal'] as const;
 export type BridgeOp = (typeof BRIDGE_OPS)[number];
@@ -70,6 +71,7 @@ export function parseBridgeRequest(body: unknown): BridgeRequest {
     propose_file: ['ref', 'caseId', 'name', 'category', 'notes', 'mime', 'contentBase64', 'reason'],
     propose_client: ['ref', 'name', 'type', 'phone', 'email', 'idNum', 'address', 'notes', 'caseTitle', 'caseType', 'court', 'caseNumber', 'opponent', 'caseNotes', 'reason'],
     propose_case: ['ref', 'clientId', 'title', 'caseType', 'court', 'caseNumber', 'opponent', 'notes', 'reason'],
+    propose_case_status: ['ref', 'caseId', 'status', 'trustNote', 'reason'],
     proposal_status: ['refs'],
     approve_proposal: ['ref'],
   };
@@ -123,6 +125,7 @@ export function runBridgeOp(db: CrmDb, req: BridgeRequest, today: string): unkno
     case 'propose_file':
     case 'propose_client':
     case 'propose_case':
+    case 'propose_case_status':
     case 'proposal_status':
     case 'approve_proposal':
       throw new BridgeInputError('פעולת הצעה לא רצה כאן (buildProposal / parseStatusRefs)');
@@ -219,10 +222,30 @@ const TASK_PRIORITIES = ['urgent', 'normal', 'low'];
 
 export const CLIENT_TYPES = ['יחיד', 'חברה', 'עוסק מורשה'];
 export const CASE_TYPES = ['general', 'debt', 'litigation', 'contract'];
+/** הסטטוסים של תיק, כמו בטופס התיק (case-status ב-app.html). */
+export const CASE_STATUSES = ['active', 'urgent', 'pending', 'closed'];
+export const CASE_STATUS_HE: Record<string, string> = { active: 'פעיל', urgent: 'דחוף', pending: 'ממתין', closed: 'סגור' };
+
+/** יתרת כספי הנאמנות בתיק, באותו כלל כמו caseTrustTotals ב-app.js (סימון/שחרור לא מזיזים את היתרה). */
+export function caseTrustBalance(db: CrmDb, caseId: string): number {
+  let b = 0;
+  for (const t of db.trustTransactions) {
+    if (t.caseId !== caseId || ['reversed', 'cancelled', 'draft'].includes(String(t.status))) continue;
+    const a = Number(t.amount) || 0;
+    if (t.type === 'deposit' || t.type === 'transfer_in' || t.type === 'correction') b += a;
+    else if (t.type === 'expense' || t.type === 'refund' || t.type === 'transfer_out') b -= a;
+  }
+  return Math.round(b * 100) / 100;
+}
+
+/** סגירת תיק עם יתרת נאמנות: כמו במסך התיק, חייבים לומר מה נעשה ביתרה. */
+function trustCloseError(balance: number) {
+  return new BridgeInputError(`בתיק יש יתרת כספי נאמנות של ₪${balance.toLocaleString('he-IL')}. כדי לסגור אותו צריך לומר מה נעשה ביתרה (trustNote), למשל "הוחזרה ללקוח"`);
+}
 
 export type Proposal = {
   ref: string;
-  actionType: 'create_task' | 'create_deadline' | 'add_diary_entry' | 'file_document' | 'create_client' | 'create_matter' | 'open_client_case';
+  actionType: 'create_task' | 'create_deadline' | 'add_diary_entry' | 'file_document' | 'create_client' | 'create_matter' | 'open_client_case' | 'update_case_status';
   label: string;
   risk: 'low' | 'medium';
   reason: string;
@@ -422,6 +445,22 @@ export function buildProposal(db: CrmDb, req: BridgeRequest, today: string): Pro
         created: { clientId: cl.id, caseId: kase.id, existingClient: null },
       };
     }
+    case 'propose_case_status': {
+      const c = caseRef(db, p.caseId, true) as CrmCase;
+      const status = str(p.status, 10, 'status', true);
+      if (!CASE_STATUSES.includes(status)) throw new BridgeInputError(`status חייב להיות אחד מ: ${CASE_STATUSES.join(', ')}`);
+      const from = CASE_STATUSES.includes(String(c.status)) ? String(c.status) : 'active';
+      if (from === status) throw new BridgeInputError(`התיק כבר במצב "${CASE_STATUS_HE[status]}"`);
+      const trustNote = str(p.trustNote, 500, 'trustNote');
+      const balance = status === 'closed' ? caseTrustBalance(db, c.id) : 0;
+      if (balance !== 0 && !trustNote) throw trustCloseError(balance);
+      return {
+        ref, actionType: 'update_case_status', risk: 'medium', reason,
+        label: `"המשרד": התיק ${short(c.name, 40)}: ${CASE_STATUS_HE[from]} ← ${CASE_STATUS_HE[status]}`,
+        caseId: c.id, clientId: c.client ?? null,
+        payload: { ...base, caseId: c.id, status, from, trustNote },
+      };
+    }
     default:
       throw new BridgeInputError('לא פעולת הצעה');
   }
@@ -445,7 +484,7 @@ export const docExtBucket = (ext: string) => (ext === 'pdf' ? 'pdf' : ext === 'd
 // (בדיקת גרסה), והדפדפן הפתוח ממזג את השינוי בשמירה הבאה שלו (db-merge.js), בלי לדרוס.
 
 /** סוגי ההצעות של "המשרד" שאפשר לאשר מהוואטסאפ. */
-export const OFFICE_APPLY_TYPES = ['open_client_case', 'create_client', 'create_matter', 'file_document', 'create_task', 'create_deadline', 'add_diary_entry'];
+export const OFFICE_APPLY_TYPES = ['open_client_case', 'create_client', 'create_matter', 'file_document', 'create_task', 'create_deadline', 'add_diary_entry', 'update_case_status'];
 
 const STAGES: Record<string, string[]> = {
   debt: ['איסוף מסמכים', 'התראה ראשונה', 'גישור', 'כתב תביעה', 'דיון', 'הוצאה לפועל', 'סגור'],
@@ -574,6 +613,30 @@ export function applyOfficeProposal(db: CrmDb, actionType: string, payload: Reco
       if (!Array.isArray(c.diary)) c.diary = [];
       c.diary.push({ text: s(p.text), date: heDateTime(now) });
       return { message: 'הרישום נוסף ליומן התיק', caseId: c.id };
+    }
+    case 'update_case_status': {
+      // כמו saveCase ב-app.js: closedAt כשנסגר (מתנקה כשנפתח מחדש), והסבר על יתרת נאמנות. היתרה נבדקת שוב כאן,
+      // כי בין ההצעה לאישור אפשר היה להפקיד כסף לתיק
+      const c = db.cases.find((x) => x.id === p.caseId) as CrmCase | undefined;
+      if (!c) throw new BridgeInputError('התיק לא נמצא');
+      const to = s(p.status);
+      if (!CASE_STATUSES.includes(to)) throw new BridgeInputError('סטטוס לא מוכר');
+      const from = CASE_STATUSES.includes(String(c.status)) ? String(c.status) : 'active';
+      if (from === to) return { message: `התיק כבר במצב "${CASE_STATUS_HE[to]}"`, caseId: c.id };
+      if (to === 'closed') {
+        const balance = caseTrustBalance(db, c.id);
+        const note = s(p.trustNote).trim();
+        if (balance !== 0 && !note) throw trustCloseError(balance);
+        c.trustCloseNote = balance !== 0 ? note : '';
+        c.closedAt = now.toISOString();
+      } else {
+        c.trustCloseNote = '';
+        c.closedAt = null;
+      }
+      c.status = to;
+      if (!Array.isArray(c.diary)) c.diary = [];
+      c.diary.push({ text: `הסטטוס שונה מ"${CASE_STATUS_HE[from]}" ל"${CASE_STATUS_HE[to]}" בהוראת ירין בוואטסאפ ("המשרד")`, date: heDateTime(now) });
+      return { message: to === 'closed' ? 'התיק נסגר' : `התיק עבר למצב "${CASE_STATUS_HE[to]}"`, caseId: c.id };
     }
     default:
       throw new BridgeInputError('אי אפשר לאשר את סוג ההצעה הזה מהוואטסאפ');

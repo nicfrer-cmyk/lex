@@ -446,3 +446,23 @@ test('"אשר את כולם": רק מסמכים מ"המשרד" לאותו תיק
   ]);
   assert.deepEqual(JSON.parse(JSON.stringify(groups)), [['m1', ['a', 'b']]]);
 });
+
+test('update_case_status ("המשרד"): אותה תוצאה כמו saveCase, ויתרת נאמנות בלי הסבר נדחית', async () => {
+  const app = loadBoth();
+  const db = freshDb(app);
+  db.cases.push({ id: 'case1', name: 'תיק', client: '', status: 'active', diary: [] });
+  const res = await app.aiApplyApproval({ action_type: 'update_case_status', proposed_payload: { caseId: 'case1', status: 'closed' } });
+  const c = db.cases[0];
+  assert.equal(res.message, 'התיק נסגר');
+  assert.equal(c.status, 'closed');
+  assert.ok(c.closedAt && !Number.isNaN(Date.parse(c.closedAt)), 'closedAt נדרש לדוח "תיקים שנסגרו"');
+  assert.equal(app.daysSinceHE(c.diary[0].date), 0);
+  assert.equal(app.__test.saves(), 1);
+  await app.aiApplyApproval({ action_type: 'update_case_status', proposed_payload: { caseId: 'case1', status: 'active' } });
+  assert.equal(c.closedAt, null);
+  db.trustTransactions.push({ id: 't1', caseId: 'case1', type: 'deposit', amount: 250, date: '2026-12-01' });
+  await assert.rejects(() => app.aiApplyApproval({ action_type: 'update_case_status', proposed_payload: { caseId: 'case1', status: 'closed' } }), /יתרת כספי נאמנות/);
+  assert.equal(c.status, 'active');
+  await app.aiApplyApproval({ action_type: 'update_case_status', proposed_payload: { caseId: 'case1', status: 'closed', trustNote: 'הוחזרה ללקוח' } });
+  assert.equal(c.trustCloseNote, 'הוחזרה ללקוח');
+});

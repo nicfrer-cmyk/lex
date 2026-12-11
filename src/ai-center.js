@@ -906,6 +906,35 @@ async function aiApplyApproval(a) {
       return { message: 'הרישום נוסף ליומן התיק' };
     }
 
+    case 'update_case_status': {
+      // סטטוס תיק בהוראת ירין ("המשרד"). אותם כללים כמו saveCase (app.js): closedAt, והסבר על יתרת נאמנות.
+      // אותה תוצאה כמו applyOfficeProposal בגשר (supabase/functions/_shared/office-bridge-core.ts).
+      const STATUS_HE = { active: 'פעיל', urgent: 'דחוף', pending: 'ממתין', closed: 'סגור' };
+      const c = db.cases.find(x => x.id === p.caseId);
+      if (!c) throw new Error('התיק לא נמצא');
+      const to = String(p.status || '');
+      if (!STATUS_HE[to]) throw new Error('סטטוס לא מוכר');
+      const from = STATUS_HE[c.status] ? c.status : 'active';
+      if (from === to) return { message: `התיק כבר במצב "${STATUS_HE[to]}"` };
+      if (to === 'closed') {
+        const balance = typeof caseTrustTotals === 'function' ? caseTrustTotals(c.id).balance : 0;
+        const note = String(p.trustNote || '').trim();
+        if (balance !== 0 && !note) throw new Error(`בתיק יש יתרת כספי נאמנות (₪${balance.toLocaleString()}). יש לסגור אותו ממסך התיק ולפרט מה נעשה ביתרה.`);
+        c.trustCloseNote = balance !== 0 ? note : '';
+        c.closedAt = new Date().toISOString();
+      } else {
+        c.trustCloseNote = '';
+        c.closedAt = null;
+      }
+      c.status = to;
+      if (!c.diary) c.diary = [];
+      c.diary.push({ text: `הסטטוס שונה מ"${STATUS_HE[from]}" ל"${STATUS_HE[to]}" בהוראת ירין ("המשרד")`, date: new Date().toLocaleString('he-IL') });
+      saveDB();
+      if (typeof renderCases === 'function' && currentPanel === 'cases') renderCases();
+      if (currentPanel === 'case-detail' && typeof reopenCaseDetailKeepingTab === 'function') reopenCaseDetailKeepingTab(c.id);
+      return { message: to === 'closed' ? 'התיק נסגר' : `התיק עבר למצב "${STATUS_HE[to]}"` };
+    }
+
     case 'open_client_case': {
       // לקוח חדש + תיק חדש בכרטיס אחד (הצעה מ"המשרד"). אותה הצעה פעמיים לא יוצרת כפילות.
       const cl = p.client || {};
