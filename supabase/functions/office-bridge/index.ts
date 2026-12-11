@@ -1,6 +1,8 @@
 // office-bridge: נקודת הכניסה של "המשרד" (חדר הסוכנים) אל LexTrack.
 // שלב 1: קריאה. שלב 2: הצעות (propose_*) שנכנסות ל-ai_approvals כ-pending, ומוחלות רק
-// כשעורך הדין מאשר אותן במסך האישורים בדפדפן. הגשר עצמו לעולם לא כותב ל-app_data.
+// כשעורך הדין מאשר אותן במסך האישורים בדפדפן.
+// approve_proposal (11.12.2026, החלטת ירין): ירין אישר בוואטסאפ, והגשר מבצע את ההצעה בעצמו. זו הכתיבה
+// היחידה של הגשר ל-app_data: דרך saveOfficeDb (בדיקת גרסה), כמו webhook-whatsapp, והדפדפן ממזג.
 //
 // אבטחה:
 //  • לא JWT של משתמש: הקורא הוא שרת. נפרס עם --no-verify-jwt, וההזדהות היא סוד משותף
@@ -11,11 +13,11 @@
 //  • רק POST. אין CORS לדפדפנים: הגשר נקרא משרת בלבד.
 //  • כל קריאה נרשמת ב-audit_logs בלי תוכן (פעולה ומספר תוצאות בלבד).
 
-import { admin, loadOfficeDb } from '../_shared/db.ts';
+import { admin, loadOfficeDb, saveOfficeDb } from '../_shared/db.ts';
 import { timingSafeEqual } from '../_shared/crypto.ts';
 import { audit } from '../_shared/audit.ts';
 import { todayISO } from '../_shared/security.ts';
-import { BridgeInputError, buildProposal, isProposeOp, parseBridgeRequest, parseStatusRefs, runBridgeOp, type Proposal } from '../_shared/office-bridge-core.ts';
+import { applyOfficeProposal, BridgeInputError, buildProposal, isProposeOp, OFFICE_APPLY_TYPES, parseBridgeRequest, parseStatusRefs, runBridgeOp, type ApplyResult, type Proposal } from '../_shared/office-bridge-core.ts';
 
 const SECRET = Deno.env.get('OFFICE_BRIDGE_SECRET') || '';
 const OFFICE_ID = Deno.env.get('OFFICE_BRIDGE_OFFICE_ID') || '';
@@ -67,6 +69,12 @@ Deno.serve(async (req) => {
     if (request.op === 'proposal_status') {
       const result = await proposalStatus(sb, parseStatusRefs(request));
       await audit(sb, { officeId: OFFICE_ID, actorType: 'webhook', actorId: 'ashwal-office', action: 'office_bridge.proposal_status', after: { count: result.proposals.length } });
+      return reply({ ok: true, op: request.op, result });
+    }
+    if (request.op === 'approve_proposal') {
+      const [ref] = parseStatusRefs({ op: request.op, params: { refs: [request.params.ref] } });
+      const result = await approveProposal(sb, ref);
+      await audit(sb, { officeId: OFFICE_ID, actorType: 'webhook', actorId: 'ashwal-office', action: 'office_bridge.approve_proposal', entityType: 'ai_approval', entityId: result.id, after: { status: result.status, via: 'whatsapp_owner' } });
       return reply({ ok: true, op: request.op, result });
     }
     const db = await loadOfficeDb(sb, OFFICE_ID);
@@ -141,6 +149,46 @@ async function findByRef(sb: Admin, ref: string) {
   const { data } = await sb.from('ai_approvals').select('id, status')
     .eq('office_id', OFFICE_ID).eq('source', 'office').eq('proposed_payload->>_ref', ref).maybeSingle();
   return data as { id: string; status: string } | null;
+}
+
+/**
+ * ירין אישר בוואטסאפ: מבצעים את ההצעה כמו "אשר ובצע".
+ *  1. claim אטומי pending → approved (לחיצה במקביל בדפדפן תיכשל ב-claim שלה ולא תבצע פעמיים).
+ *  2. ביצוע ב-saveOfficeDb (בדיקת גרסה). הפונקציה אידמפוטנטית לפי המזהים שבהצעה.
+ *  3. סימון applied; כישלון מסומן failed עם הסיבה (רק אם לא בוצע).
+ * הצעה שכבר בוצעה מחזירה applied בלי לגעת בכלום. approved שלא בוצעה (ניסיון קודם שנקטע) מבוצעת שוב.
+ */
+async function approveProposal(sb: Admin, ref: string): Promise<ApplyResult & { id: string | null; status: string }> {
+  const { data: row } = await sb.from('ai_approvals')
+    .select('id, status, action_type, proposed_payload, edited_payload, applied_at')
+    .eq('office_id', OFFICE_ID).eq('source', 'office').eq('proposed_payload->>_ref', ref).maybeSingle();
+  if (!row) throw new BridgeInputError('ההצעה לא נמצאה');
+  if (row.status === 'applied') return { id: row.id, status: 'applied', message: 'כבר בוצע' };
+  if (!['pending', 'approved'].includes(row.status) || row.applied_at) throw new BridgeInputError(`אי אפשר לאשר: ההצעה במצב ${row.status}`);
+  if (!OFFICE_APPLY_TYPES.includes(row.action_type)) throw new BridgeInputError('אי אפשר לאשר את סוג ההצעה הזה מהוואטסאפ');
+  if (row.status === 'pending') {
+    const { data: claimed } = await sb.from('ai_approvals')
+      .update({ status: 'approved', approved_at: new Date().toISOString() })
+      .eq('id', row.id).eq('status', 'pending').select('id');
+    if (!claimed?.length) {
+      const { data: now } = await sb.from('ai_approvals').select('status').eq('id', row.id).single();
+      if (now?.status === 'applied') return { id: row.id, status: 'applied', message: 'כבר בוצע' };
+      throw new BridgeInputError('ההצעה טופלה במקביל במסך האישורים');
+    }
+  }
+  const payload = (row.edited_payload || row.proposed_payload || {}) as Record<string, unknown>;
+  let result: ApplyResult = { message: '' };
+  try {
+    await saveOfficeDb(sb, OFFICE_ID, (db) => { result = applyOfficeProposal(db, row.action_type, payload); });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    await sb.from('ai_approvals').update({ status: 'failed', apply_error: msg.slice(0, 500) })
+      .eq('id', row.id).in('status', ['pending', 'approved']).is('applied_at', null);
+    if (e instanceof BridgeInputError) throw e;
+    throw new Error(`apply: ${msg}`);
+  }
+  await sb.from('ai_approvals').update({ status: 'applied', applied_at: new Date().toISOString() }).eq('id', row.id);
+  return { id: row.id, status: 'applied', ...result };
 }
 
 /** מה קרה להצעות: ממתינה, בוצעה, נדחתה (עם הסיבה), נכשלה או פגה. */

@@ -16,7 +16,8 @@ import type { CrmDb, CrmCase, CrmClient } from './db.ts';
 // client_details: כרטיס לקוח מלא (כולל ת"ז, כתובת והערות). במשרד רק אורי, ורק בפקודה של ירין מהמספר האישי שלו.
 export const READ_OPS = ['find_clients', 'find_cases', 'get_case', 'list_deadlines', 'list_docs', 'client_details'] as const;
 export const PROPOSE_OPS = ['propose_task', 'propose_deadline', 'propose_diary', 'propose_file', 'propose_client', 'propose_case'] as const;
-export const BRIDGE_OPS = [...READ_OPS, ...PROPOSE_OPS, 'proposal_status'] as const;
+// approve_proposal: ירין אישר בוואטסאפ ("מאשר") הצעה של "המשרד", והגשר מבצע אותה ב-LexTrack בעצמו (החלטה 11.12.2026).
+export const BRIDGE_OPS = [...READ_OPS, ...PROPOSE_OPS, 'proposal_status', 'approve_proposal'] as const;
 export type BridgeOp = (typeof BRIDGE_OPS)[number];
 
 export class BridgeInputError extends Error {}
@@ -70,6 +71,7 @@ export function parseBridgeRequest(body: unknown): BridgeRequest {
     propose_client: ['ref', 'name', 'type', 'phone', 'email', 'idNum', 'address', 'notes', 'caseTitle', 'caseType', 'court', 'caseNumber', 'opponent', 'caseNotes', 'reason'],
     propose_case: ['ref', 'clientId', 'title', 'caseType', 'court', 'caseNumber', 'opponent', 'notes', 'reason'],
     proposal_status: ['refs'],
+    approve_proposal: ['ref'],
   };
   const extra = Object.keys(params).filter((k) => !allowed[op as BridgeOp].includes(k));
   if (extra.length) throw new BridgeInputError(`פרמטרים לא מוכרים: ${extra.join(', ')}`);
@@ -122,6 +124,7 @@ export function runBridgeOp(db: CrmDb, req: BridgeRequest, today: string): unkno
     case 'propose_client':
     case 'propose_case':
     case 'proposal_status':
+    case 'approve_proposal':
       throw new BridgeInputError('פעולת הצעה לא רצה כאן (buildProposal / parseStatusRefs)');
     case 'find_clients': {
       const q = str(p.q, MAX_Q, 'q', true);
@@ -434,3 +437,145 @@ export function parseStatusRefs(req: BridgeRequest): string[] {
 
 /** הדלי של docs.ext שהמסכים של LexTrack מכירים (getExt ב-app.js). */
 export const docExtBucket = (ext: string) => (ext === 'pdf' ? 'pdf' : ext === 'doc' || ext === 'docx' ? 'doc' : 'img');
+
+// ---------- ביצוע הצעה שאושרה בוואטסאפ ----------
+//
+// אותה תוצאה בדיוק כמו "אשר ובצע" במסך האישורים (aiApplyApproval ב-src/ai-center.js): אותם שדות,
+// אותם מונים, אותה אידמפוטנטיות. הפונקציה טהורה ומשנה את db שקיבלה; השמירה ב-saveOfficeDb
+// (בדיקת גרסה), והדפדפן הפתוח ממזג את השינוי בשמירה הבאה שלו (db-merge.js), בלי לדרוס.
+
+/** סוגי ההצעות של "המשרד" שאפשר לאשר מהוואטסאפ. */
+export const OFFICE_APPLY_TYPES = ['open_client_case', 'create_client', 'create_matter', 'file_document', 'create_task', 'create_deadline', 'add_diary_entry'];
+
+const STAGES: Record<string, string[]> = {
+  debt: ['איסוף מסמכים', 'התראה ראשונה', 'גישור', 'כתב תביעה', 'דיון', 'הוצאה לפועל', 'סגור'],
+  general: ['פתיחה', 'בטיפול', "ממתין לצד ג'", 'דיון', 'סגור'],
+  litigation: ['הכנת כתב טענות', 'הוגש כתב תביעה', 'כתב הגנה', 'קדם משפט', 'הליכים מקדמיים', 'גישור / פשרה', 'הוכחות', 'סיכומים', 'פסק דין', 'ערעור', 'סגור'],
+  contract: ['טיוטה', 'משא ומתן', 'ממתין לחתימה', 'נחתם', 'בתוקף', 'חידוש / הארכה', 'הסתיים'],
+};
+const PALETTE = [
+  ['rgba(37,99,235,0.15)', 'var(--accent2)'],
+  ['rgba(22,163,74,0.15)', 'var(--success)'],
+  ['rgba(217,119,6,0.15)', 'var(--warning)'],
+  ['rgba(220,38,38,0.15)', 'var(--danger)'],
+];
+const newUid = () => Date.now().toString(36) + Math.random().toString(36).substring(2, 7);
+const safeId = (id: unknown, list: Array<{ id: string }>) =>
+  typeof id === 'string' && /^[A-Za-z0-9_-]{6,40}$/.test(id) && !list.some((x) => x.id === id) ? id : newUid();
+const heDate = (d: Date) => d.toLocaleDateString('he-IL', { timeZone: 'Asia/Jerusalem' });
+const heDateTime = (d: Date) => d.toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem' });
+const s = (v: unknown) => (v == null ? '' : String(v));
+
+function counters(db: CrmDb) {
+  const c = db.counters as { nextClientNumber?: number; caseCounters?: Record<string, number> };
+  if (!(Number(c.nextClientNumber) >= 1)) c.nextClientNumber = 1;
+  if (!c.caseCounters || typeof c.caseCounters !== 'object') c.caseCounters = {};
+  return c as { nextClientNumber: number; caseCounters: Record<string, number> };
+}
+
+function createClient(db: CrmDb, p: Record<string, unknown>): CrmClient {
+  const [color, textColor] = PALETTE[db.clients.length % 4];
+  const name = s(p.name);
+  const k = counters(db);
+  const c = {
+    id: safeId(p.id, db.clients), clientNumber: String(k.nextClientNumber++), name,
+    type: CLIENT_TYPES.includes(s(p.type)) ? s(p.type) : 'יחיד',
+    phone: s(p.phone), email: s(p.email), address: s(p.address), idNum: s(p.idNum), contact: '', contactPhone: '',
+    notes: s(p.notes), color, textColor,
+    initials: name.split(' ').filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase(),
+  } as unknown as CrmClient;
+  db.clients.push(c);
+  return c;
+}
+
+function createMatter(db: CrmDb, p: Record<string, unknown>, clientId: string, now: Date): CrmCase {
+  const caseType = STAGES[s(p.caseType)] ? s(p.caseType) : 'general';
+  const stages = STAGES[caseType];
+  const cl = db.clients.find((x) => x.id === clientId);
+  const k = counters(db);
+  let sub = '';
+  if (cl?.clientNumber) {
+    if (!k.caseCounters[clientId]) k.caseCounters[clientId] = 1;
+    sub = `${cl.clientNumber}/${k.caseCounters[clientId]++}`;
+  }
+  const c = {
+    id: safeId(p.id, db.cases), name: s(p.name), caseType, client: clientId, amount: Number(p.amount) || 0,
+    stage: stages.includes(s(p.stage)) ? s(p.stage) : stages[0],
+    status: 'active', number: s(p.number), notes: s(p.notes), court: s(p.court), courtNumber: '',
+    debtorName: s(p.debtorName), debtorId: '', debtorAddress: '', debtorPhone: '', debtorEmail: '', debtorType: 'יחיד', debtDesc: '',
+    feeType: 'percent', feePct: 15, feeFixed: 0, feeVat: 'yes', expensesType: 'client', retainer: 0, feeNotes: '',
+    opened: heDate(now),
+    diary: [{ text: 'התיק נפתח בהצעה מ"המשרד" ואושר בוואטסאפ', date: heDateTime(now) }],
+    legalDocs: {}, collected: 0, caseSubNumber: sub, closedAt: null, trustCloseNote: '',
+  } as unknown as CrmCase;
+  db.cases.unshift(c);
+  return c;
+}
+
+export type ApplyResult = { message: string; clientId?: string; caseId?: string; docId?: string };
+
+/** מבצע הצעה של "המשרד" על ה-CRM. זורק BridgeInputError כשאי אפשר (תיק שנמחק וכו'). */
+export function applyOfficeProposal(db: CrmDb, actionType: string, payload: Record<string, unknown>, now = new Date()): ApplyResult {
+  const p = payload || {};
+  switch (actionType) {
+    case 'open_client_case': {
+      const cl = (p.client || {}) as Record<string, unknown>;
+      const cs = (p.case || {}) as Record<string, unknown>;
+      const done = cs.id ? db.cases.find((x) => x.id === cs.id) : null;
+      if (done) return { message: 'התיק כבר נפתח', clientId: done.client as string, caseId: done.id };
+      let client: CrmClient | null = cl.id ? db.clients.find((x) => x.id === cl.id) || null : null;
+      let linked = false;
+      if (!client && !p._forceNewClient) {
+        const m = findClientMatch(db, s(cl.phone), s(cl.idNum));
+        if (m) { client = db.clients.find((x) => x.id === m.id) || null; linked = !!client; }
+      }
+      if (!client) client = createClient(db, cl);
+      const kase = createMatter(db, cs, client.id, now);
+      return { message: linked ? `התיק נפתח אצל הלקוח הקיים ${client.name}` : 'הלקוח והתיק נפתחו', clientId: client.id, caseId: kase.id };
+    }
+    case 'create_client': {
+      if (p.id && db.clients.some((x) => x.id === p.id)) return { message: 'הלקוח כבר קיים', clientId: s(p.id) };
+      const m = p._forceNewClient ? null : findClientMatch(db, s(p.phone), s(p.idNum));
+      if (m) return { message: `לא נוצר לקוח כפול: קיים ${m.name}`, clientId: m.id };
+      return { message: 'הלקוח נוצר', clientId: createClient(db, p).id };
+    }
+    case 'create_matter': {
+      const clientId = s(p.client || p.clientId);
+      if (!db.clients.some((c) => c.id === clientId)) throw new BridgeInputError('הלקוח לא נמצא');
+      const done = p.id ? db.cases.find((x) => x.id === p.id) : null;
+      if (done) return { message: 'התיק כבר נפתח', clientId, caseId: done.id };
+      return { message: 'התיק נפתח', clientId, caseId: createMatter(db, p, clientId, now).id };
+    }
+    case 'file_document': {
+      const c = db.cases.find((x) => x.id === p.caseId);
+      if (!c) throw new BridgeInputError('התיק לא נמצא');
+      const filePath = s(p.filePath);
+      if (!/^[0-9a-f-]{36}\/documents\/[^/]+$/i.test(filePath)) throw new BridgeInputError('נתיב הקובץ לא תקין');
+      const had = db.docs.find((d) => d.filePath === filePath);
+      if (had) return { message: 'המסמך כבר מתויק', caseId: c.id, docId: had.id };
+      const name = s(p.name) || 'מסמך';
+      const ext = (name.split('.').pop() || '').toLowerCase();
+      const doc = { id: newUid(), name, cat: s(p.cat) || 'אחר', caseId: c.id, notes: s(p.notes), date: heDate(now), ext: docExtBucket(ext), filePath, origName: name };
+      db.docs.unshift(doc as never);
+      return { message: 'המסמך תויק בתיק', caseId: c.id, docId: doc.id };
+    }
+    case 'create_task': {
+      const t = { id: newUid(), text: s(p.text), due: s(p.due), caseId: s(p.caseId), priority: s(p.priority) || 'normal', notes: s(p.notes), done: false };
+      db.tasks.unshift(t as never);
+      return { message: 'המשימה נוצרה' };
+    }
+    case 'create_deadline': {
+      db.events.push({ id: newUid(), title: s(p.title), date: s(p.date), time: s(p.time), location: '', type: 'מועד אחרון', caseId: s(p.caseId), notes: s(p.notes), aiSuggested: true, aiConfirmedAt: now.toISOString() } as never);
+      return { message: 'המועד נקבע' };
+    }
+    case 'add_diary_entry': {
+      const c = db.cases.find((x) => x.id === p.caseId) as (CrmCase & { diary?: unknown[] }) | undefined;
+      if (!c) throw new BridgeInputError('התיק לא נמצא');
+      if (!Array.isArray(c.diary)) c.diary = [];
+      c.diary.push({ text: s(p.text), date: heDateTime(now) });
+      return { message: 'הרישום נוסף ליומן התיק', caseId: c.id };
+    }
+    default:
+      throw new BridgeInputError('אי אפשר לאשר את סוג ההצעה הזה מהוואטסאפ');
+  }
+}

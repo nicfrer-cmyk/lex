@@ -262,3 +262,47 @@ test('propose_client: ולידציה', async () => {
   assert.throws(() => parseBridgeRequest({ op: 'propose_client', params: { ref: 'office:client:ffff6666', name: 'x', id: 'hack' } }), BridgeInputError);
   assert.equal(run({ name: 'x', idNum: '51-234567-8' }).payload.idNum, '512345678');
 });
+
+test('approve_proposal: לקוח ותיק נוצרים בדיוק כמו "אשר ובצע", ופעם שנייה לא יוצרת כפילות', async () => {
+  const { applyOfficeProposal, buildProposal, parseBridgeRequest } = await load();
+  const d = db();
+  d.counters = { nextClientNumber: 7, caseCounters: {} };
+  d.docs = []; d.tasks = []; d.events = [];
+  const before = { clients: d.clients.length, cases: d.cases.length };
+  const pr = buildProposal(d, parseBridgeRequest({ op: 'propose_client', params: { ref: 'office:client:bbbb2222', name: 'אופק קפיטל בע"מ', type: 'חברה', caseTitle: 'ירין נ אופק קפיטל', caseType: 'litigation' } }), TODAY);
+  const r = applyOfficeProposal(d, pr.actionType, pr.payload, new Date('2026-12-11T14:00:00Z'));
+  assert.equal(r.message, 'הלקוח והתיק נפתחו');
+  assert.equal(r.clientId, pr.created.clientId);
+  assert.equal(r.caseId, pr.created.caseId);
+  const cl = d.clients.find((c) => c.id === r.clientId);
+  const cs = d.cases.find((c) => c.id === r.caseId);
+  assert.equal(cl.clientNumber, '7');
+  assert.equal(cl.type, 'חברה');
+  assert.equal(d.counters.nextClientNumber, 8);
+  assert.equal(cs.client, cl.id);
+  assert.equal(cs.caseSubNumber, '7/1');
+  assert.equal(cs.stage, 'הכנת כתב טענות');
+  assert.equal(cs.status, 'active');
+  assert.equal(cs.opened, '11.12.2026');
+  const again = applyOfficeProposal(d, pr.actionType, pr.payload);
+  assert.equal(again.message, 'התיק כבר נפתח');
+  assert.equal(d.clients.length, before.clients + 1);
+  assert.equal(d.cases.length, before.cases + 1);
+});
+
+test('approve_proposal: תיוק מסמך, משימה ויומן; סוג לא מוכר נדחה', async () => {
+  const { applyOfficeProposal, BridgeInputError } = await load();
+  const d = db();
+  d.docs = []; d.tasks = []; d.events = []; d.counters = {};
+  const filePath = '11111111-2222-3333-4444-555555555555/documents/abc-x';
+  const r = applyOfficeProposal(d, 'file_document', { caseId: 'cs-egged', name: 'חוזה.pdf', cat: 'אחר', filePath });
+  assert.equal(r.message, 'המסמך תויק בתיק');
+  assert.equal(d.docs[0].ext, 'pdf');
+  assert.equal(applyOfficeProposal(d, 'file_document', { caseId: 'cs-egged', name: 'חוזה.pdf', filePath }).message, 'המסמך כבר מתויק');
+  assert.throws(() => applyOfficeProposal(d, 'file_document', { caseId: 'cs-egged', name: 'x', filePath: '../etc' }), BridgeInputError);
+  applyOfficeProposal(d, 'create_task', { text: 'להתקשר', caseId: 'cs-egged' });
+  assert.equal(d.tasks[0].text, 'להתקשר');
+  applyOfficeProposal(d, 'add_diary_entry', { caseId: 'cs-egged', text: 'שיחה' });
+  assert.equal(d.cases[0].diary.at(-1).text, 'שיחה');
+  assert.throws(() => applyOfficeProposal(d, 'send_email', {}), BridgeInputError);
+});
