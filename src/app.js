@@ -5350,7 +5350,9 @@ let officeVatRate = 18; // updated in bootApp() from the office's actual configu
 async function bootApp() {
   const tmNav = document.getElementById('nav-templates-item');
   if (tmNav) tmNav.style.display = '';
-  loadDB().catch(showLoadFailure);
+  // קישור ישיר למסך האישורים (#approvals), למשל מההודעה של אורי בוואטסאפ: נפתח אחרי שהנתונים
+  // נטענו, כי "אשר ובצע" כותב לנתונים.
+  loadDB().catch(showLoadFailure).then(() => { if (!document.getElementById('load-failure-gate') && typeof aiOpenFromLink === 'function') aiOpenFromLink(); });
   try {
     const office = await Platform.getOfficeInfo();
     officeVatRate = office.vat_rate ?? 18;

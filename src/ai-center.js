@@ -165,6 +165,15 @@ function renderAiCenter() {
   aiSubscribeRealtime();
 }
 
+// #approvals בכתובת: פותחים ישר את מסך האישורים, ומנקים את הסימן כדי שרענון לא יחזור לשם.
+function aiOpenFromLink() {
+  if (location.hash !== '#approvals') return;
+  aiTab = 'approvals';
+  const navEl = document.getElementById('nav-ai-center-item');
+  nav('ai-center', navEl);
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* לא קריטי */ }
+}
+
 function aiNav(tab) {
   aiTab = tab;
   renderAiCenter();
