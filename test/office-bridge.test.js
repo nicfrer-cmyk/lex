@@ -185,3 +185,28 @@ test('הצעה לא רצה דרך runBridgeOp, ו-proposal_status מקבל רק 
   }
   assert.throws(() => parseBridgeRequest({ op: 'propose_task', params: { ref: REF, text: 'x', officeId: 'other' } }), BridgeInputError);
 });
+
+test('find_clients: חיפוש לפי טלפון בכל צורה', async () => {
+  const { parseBridgeRequest, runBridgeOp } = await load();
+  const d = db();
+  const phone = d.clients.find((c) => c.name === 'לאון בדיקה').phone;
+  const digits = String(phone).replace(/\D/g, '');
+  for (const q of [phone, digits, '972' + digits.slice(1)]) {
+    const r = runBridgeOp(d, parseBridgeRequest({ op: 'find_clients', params: { q } }), TODAY);
+    assert.equal(r.clients[0]?.name, 'לאון בדיקה', q);
+  }
+});
+
+test('client_details: כרטיס מלא עם ת"ז וכתובת, ורק לפי מזהה', async () => {
+  const { parseBridgeRequest, runBridgeOp, BridgeInputError } = await load();
+  const d = db();
+  const leon = d.clients.find((c) => c.name === 'לאון בדיקה');
+  const r = runBridgeOp(d, parseBridgeRequest({ op: 'client_details', params: { id: leon.id } }), TODAY);
+  assert.equal(r.client.name, 'לאון בדיקה');
+  assert.equal(r.client.idNum, '000000018');
+  assert.ok('address' in r.client && 'notes' in r.client);
+  assert.ok(Array.isArray(r.cases));
+  assert.deepEqual(runBridgeOp(d, parseBridgeRequest({ op: 'client_details', params: { id: 'nope' } }), TODAY), { client: null });
+  assert.throws(() => runBridgeOp(d, parseBridgeRequest({ op: 'client_details', params: {} }), TODAY), BridgeInputError);
+  assert.throws(() => parseBridgeRequest({ op: 'client_details', params: { id: leon.id, q: 'x' } }), BridgeInputError);
+});

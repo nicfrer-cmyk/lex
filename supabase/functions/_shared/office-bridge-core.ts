@@ -13,7 +13,8 @@
 
 import type { CrmDb, CrmCase, CrmClient } from './db.ts';
 
-export const READ_OPS = ['find_clients', 'find_cases', 'get_case', 'list_deadlines', 'list_docs'] as const;
+// client_details: כרטיס לקוח מלא (כולל ת"ז, כתובת והערות). במשרד רק אורי, ורק בפקודה של ירין מהמספר האישי שלו.
+export const READ_OPS = ['find_clients', 'find_cases', 'get_case', 'list_deadlines', 'list_docs', 'client_details'] as const;
 export const PROPOSE_OPS = ['propose_task', 'propose_deadline', 'propose_diary', 'propose_file'] as const;
 export const BRIDGE_OPS = [...READ_OPS, ...PROPOSE_OPS, 'proposal_status'] as const;
 export type BridgeOp = (typeof BRIDGE_OPS)[number];
@@ -57,6 +58,7 @@ export function parseBridgeRequest(body: unknown): BridgeRequest {
   if (!params || typeof params !== 'object' || Array.isArray(params)) throw new BridgeInputError('params חייב להיות אובייקט');
   const allowed: Record<BridgeOp, string[]> = {
     find_clients: ['q'],
+    client_details: ['id'],
     find_cases: ['q', 'clientId', 'includeClosed'],
     get_case: ['id'],
     list_deadlines: ['days', 'caseId'],
@@ -79,6 +81,12 @@ const matches = (q: string, ...fields: unknown[]) => {
 };
 
 // ---------- תצוגות מצומצמות ----------
+
+/** ספרות בלבד, ו-972 בהתחלה הופך ל-0 (כמו שהמספרים שמורים ב-LexTrack). */
+function phoneDigits(v: unknown): string {
+  const d = String(v ?? '').replace(/\D/g, '');
+  return d.startsWith('972') ? '0' + d.slice(3) : d;
+}
 
 function clientView(c: CrmClient) {
   return { id: c.id, name: c.name, type: c.type ?? null, phone: c.phone || null, email: c.email || null };
@@ -113,8 +121,28 @@ export function runBridgeOp(db: CrmDb, req: BridgeRequest, today: string): unkno
       throw new BridgeInputError('פעולת הצעה לא רצה כאן (buildProposal / parseStatusRefs)');
     case 'find_clients': {
       const q = str(p.q, MAX_Q, 'q', true);
-      const all = db.clients.filter((c) => matches(q, c.name, c.phone, c.email));
+      // טלפון בכל צורה: 050-1234567, 0501234567, 972501234567
+      const qd = phoneDigits(q);
+      const all = db.clients.filter((c) => matches(q, c.name, c.phone, c.email) || (qd.length >= 7 && [c.phone, c.contactPhone].some((x) => phoneDigits(x).includes(qd))));
       return { clients: all.slice(0, MAX_RESULTS).map(clientView), total: all.length };
+    }
+    case 'client_details': {
+      const id = str(p.id, 64, 'id', true);
+      const c = db.clients.find((x) => x.id === id);
+      if (!c) return { client: null };
+      const cases = db.cases.filter((k) => k.client === c.id).map((k) => caseView(k, db));
+      return {
+        client: {
+          ...clientView(c),
+          clientNumber: c.clientNumber || null,
+          idNum: c.idNum || null,
+          address: c.address || null,
+          contact: c.contact || null,
+          contactPhone: c.contactPhone || null,
+          notes: c.notes || null,
+        },
+        cases,
+      };
     }
     case 'find_cases': {
       const q = str(p.q, MAX_Q, 'q');
