@@ -71,7 +71,9 @@ Deno.serve(async (req) => {
     }
     const db = await loadOfficeDb(sb, OFFICE_ID);
     if (isProposeOp(request.op)) {
-      const result = await saveProposal(sb, buildProposal(db, request, todayISO()));
+      const proposal = buildProposal(db, request, todayISO());
+      // לקוח/תיק חדשים: המשרד מקבל מראש את המזהים שייווצרו באישור (ולקוח כפול, אם נמצא)
+      const result = { ...(await saveProposal(sb, proposal)), ...(proposal.created ?? {}) };
       await audit(sb, { officeId: OFFICE_ID, actorType: 'webhook', actorId: 'ashwal-office', action: `office_bridge.${request.op}`, entityType: 'ai_approval', entityId: result.id, after: { duplicate: result.duplicate } });
       return reply({ ok: true, op: request.op, result });
     }

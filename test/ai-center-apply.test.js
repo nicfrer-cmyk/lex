@@ -382,3 +382,67 @@ test('file_document: נתיב מחוץ לתיקיית המסמכים נדחה', 
   }
   assert.equal(db.docs.length, 0);
 });
+
+test('open_client_case (מ"המשרד"): לקוח ותיק נוצרים עם המזהים מההצעה, ופעם שנייה לא יוצרת כפילות', async () => {
+  const app = loadBoth();
+  const db = freshDb(app);
+  const a = {
+    source: 'office', action_type: 'open_client_case',
+    proposed_payload: {
+      client: { id: 'ofcAAAAAAAAAAAA', name: 'רונית חדשה', type: 'יחיד', phone: '052-1112233', idNum: '012345678', email: '' },
+      case: { id: 'ofmBBBBBBBBBBBB', name: 'רונית נ\' המעסיק', caseType: 'litigation', court: 'בית הדין לעבודה', number: '', debtorName: 'המעסיק', notes: '' },
+    },
+  };
+  const r = await app.aiApplyApproval(a);
+  assert.equal(r.message, 'הלקוח והתיק נפתחו');
+  assert.equal(db.clients.length, 1);
+  assert.equal(db.clients[0].id, 'ofcAAAAAAAAAAAA');
+  assert.equal(db.clients[0].idNum, '012345678');
+  const c = db.cases[0];
+  assert.equal(c.id, 'ofmBBBBBBBBBBBB');
+  assert.equal(c.client, 'ofcAAAAAAAAAAAA');
+  assert.equal(c.caseType, 'litigation');
+  assert.equal(c.stage, 'הכנת כתב טענות');
+  assert.equal(c.caseSubNumber, '1/1');
+  assert.match(c.opened, HE_DATE);
+  const again = await app.aiApplyApproval(a);
+  assert.equal(again.message, 'התיק כבר נפתח');
+  assert.equal(db.clients.length, 1);
+  assert.equal(db.cases.length, 1);
+});
+
+test('open_client_case: לקוח קיים (אותו טלפון) מקבל את התיק, ולא נוצר כפול; "צור בכל זאת" יוצר', async () => {
+  const app = loadBoth();
+  const db = freshDb(app);
+  db.clients.push({ id: 'cl1', name: 'לאון', clientNumber: '7', phone: '050-0000001' });
+  const base = { source: 'office', action_type: 'open_client_case' };
+  const r = await app.aiApplyApproval(Object.assign({}, base, { proposed_payload: { client: { id: 'ofcNEW1111111', name: 'לאון', phone: '+972500000001' }, case: { id: 'ofmCASE111111', name: 'תיק שני', caseType: 'general' } } }));
+  assert.match(r.message, /הלקוח הקיים לאון/);
+  assert.equal(db.clients.length, 1);
+  assert.equal(db.cases[0].client, 'cl1');
+  await app.aiApplyApproval(Object.assign({}, base, { proposed_payload: { _forceNewClient: true, client: { id: 'ofcNEW2222222', name: 'לאון אחר', phone: '0500000001' }, case: { id: 'ofmCASE222222', name: 'תיק שלישי' } } }));
+  assert.equal(db.clients.length, 2);
+  assert.equal(db.cases[0].client, 'ofcNEW2222222');
+  assert.equal(db.clients[1]._forceNewClient, undefined, 'מפתח פנימי לא נשמר ברשומה');
+});
+
+test('create_client / create_matter מ"המשרד": מזהה לא בטוח לא נשמר, וכפילות נחסמת', async () => {
+  const app = loadBoth();
+  const db = freshDb(app);
+  db.clients.push({ id: 'cl1', name: 'דנה', clientNumber: '3', idNum: '123456782' });
+  const dup = await app.aiApplyApproval({ source: 'office', action_type: 'create_client', proposed_payload: { id: 'ofcX12345678', name: 'דנה ד', idNum: '123456782' } });
+  assert.match(dup.message, /לא נוצר לקוח כפול/);
+  assert.equal(db.clients.length, 1);
+  await app.aiApplyApproval({ source: 'office', action_type: 'create_matter', proposed_payload: { id: "x'); alert(1);//", client: 'cl1', name: 'תיק', caseType: 'contract' } });
+  assert.match(db.cases[0].id, /^[a-z0-9]+$/, 'מזהה זדוני הוחלף ב-uid()');
+  assert.equal(db.cases[0].stage, 'טיוטה');
+});
+
+test('"אשר את כולם": רק מסמכים מ"המשרד" לאותו תיק, שניים ומעלה, לא קריטיים', () => {
+  const app = loadBoth();
+  const p = (id, extra) => Object.assign({ id, source: 'office', action_type: 'file_document', risk_level: 'medium', matter_id: 'm1' }, extra || {});
+  const groups = app.aiOfficeFileGroupsOf([
+    p('a'), p('b'), p('c', { matter_id: 'm2' }), p('d', { source: 'agent' }), p('e', { risk_level: 'critical' }), p('f', { action_type: 'create_task' }),
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(groups)), [['m1', ['a', 'b']]]);
+});

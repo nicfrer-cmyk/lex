@@ -210,3 +210,55 @@ test('client_details: כרטיס מלא עם ת"ז וכתובת, ורק לפי �
   assert.throws(() => runBridgeOp(d, parseBridgeRequest({ op: 'client_details', params: {} }), TODAY), BridgeInputError);
   assert.throws(() => parseBridgeRequest({ op: 'client_details', params: { id: leon.id, q: 'x' } }), BridgeInputError);
 });
+
+test('propose_client: לקוח חדש + תיק בכרטיס אחד, מזהים יציבים מראש', async () => {
+  const { parseBridgeRequest, buildProposal, derivedId } = await load();
+  const req = parseBridgeRequest({ op: 'propose_client', params: { ref: 'office:client:aaaa1111', name: 'רונית חדשה', phone: '052-1112233', idNum: '012345678', caseTitle: 'רונית נ\' המעסיק', caseType: 'litigation', court: 'בית הדין לעבודה' } });
+  const pr = buildProposal(db(), req, TODAY);
+  assert.equal(pr.actionType, 'open_client_case');
+  assert.equal(pr.payload.client.name, 'רונית חדשה');
+  assert.equal(pr.payload.case.name, 'רונית נ\' המעסיק');
+  assert.equal(pr.payload.case.caseType, 'litigation');
+  assert.equal(pr.created.caseId, derivedId('case', 'office:client:aaaa1111'));
+  assert.equal(pr.created.clientId, pr.payload.client.id);
+  assert.equal(pr.created.existingClient, null);
+  assert.match(pr.created.caseId, /^[A-Za-z0-9]{20,40}$/);
+  // אותו ref = אותם מזהים (ניסיון חוזר)
+  assert.equal(buildProposal(db(), req, TODAY).created.caseId, pr.created.caseId);
+});
+
+test('propose_client: לקוח קיים לפי טלפון בכל צורה או לפי ת"ז, התיק נפתח אצלו', async () => {
+  const { parseBridgeRequest, buildProposal } = await load();
+  const byPhone = buildProposal(db(), parseBridgeRequest({ op: 'propose_client', params: { ref: 'office:client:bbbb2222', name: 'לאון', phone: '+972 50-000-0001', caseTitle: 'תיק שני' } }), TODAY);
+  assert.equal(byPhone.created.existingClient.id, 'cl-leon');
+  assert.equal(byPhone.created.clientId, 'cl-leon');
+  assert.match(byPhone.label, /ללקוח הקיים/);
+  const withId = db();
+  withId.clients.push({ id: 'cl-tz', name: 'בעל ת"ז', idNum: '012345678' });
+  const byId = buildProposal(withId, parseBridgeRequest({ op: 'propose_client', params: { ref: 'office:client:cccc3333', name: 'מישהו', idNum: '12345678' } }), TODAY);
+  assert.equal(byId.created.existingClient.id, 'cl-tz', 'אפסים מובילים לא משנים');
+  assert.equal(byId.actionType, 'create_client');
+  assert.equal(byId.created.existingClient.by, 'idNum');
+});
+
+test('propose_case: תיק ללקוח קיים; לקוח לא קיים נדחה', async () => {
+  const { parseBridgeRequest, buildProposal, BridgeInputError } = await load();
+  const pr = buildProposal(db(), parseBridgeRequest({ op: 'propose_case', params: { ref: 'office:case:dddd4444', clientId: 'cl-dana', title: 'תיק חדש לדנה' } }), TODAY);
+  assert.equal(pr.actionType, 'create_matter');
+  assert.equal(pr.payload.client, 'cl-dana');
+  assert.equal(pr.payload.caseType, 'general');
+  assert.equal(pr.created.caseId, pr.payload.id);
+  assert.throws(() => buildProposal(db(), parseBridgeRequest({ op: 'propose_case', params: { ref: 'office:case:eeee5555', clientId: 'nope', title: 'x' } }), TODAY), BridgeInputError);
+});
+
+test('propose_client: ולידציה', async () => {
+  const { parseBridgeRequest, buildProposal, BridgeInputError } = await load();
+  const run = (params) => buildProposal(db(), parseBridgeRequest({ op: 'propose_client', params: { ref: 'office:client:ffff6666', ...params } }), TODAY);
+  assert.throws(() => run({}), BridgeInputError);
+  assert.throws(() => run({ name: 'x', idNum: '12a' }), BridgeInputError);
+  assert.throws(() => run({ name: 'x', type: 'אחר' }), BridgeInputError);
+  assert.throws(() => run({ name: 'x', email: 'לא מייל' }), BridgeInputError);
+  assert.throws(() => run({ name: 'x', caseTitle: 'y', caseType: 'bad' }), BridgeInputError);
+  assert.throws(() => parseBridgeRequest({ op: 'propose_client', params: { ref: 'office:client:ffff6666', name: 'x', id: 'hack' } }), BridgeInputError);
+  assert.equal(run({ name: 'x', idNum: '51-234567-8' }).payload.idNum, '512345678');
+});

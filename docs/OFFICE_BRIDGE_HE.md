@@ -34,9 +34,13 @@
 | `propose_deadline` | `ref`, `title`, `date` (היום והלאה), `time`, `caseId`, `notes`, `reason` | `create_deadline` |
 | `propose_diary` | `ref`, `caseId`, `text`, `reason` | `add_diary_entry` |
 | `propose_file` | `ref`, `caseId`, `name`, `category`, `notes`, `mime`, `contentBase64` (עד 10MB: PDF, Word, JPG, PNG), `reason` | `file_document` |
+| `propose_client` | `ref`, `name` (חובה), `type` (יחיד/חברה/עוסק מורשה), `phone`, `email`, `idNum` (5–9 ספרות), `address`, `notes`, `reason`; ולתיק באותו כרטיס: `caseTitle`, `caseType` (general/debt/litigation/contract), `court`, `caseNumber`, `opponent`, `caseNotes` | `create_client`, או `open_client_case` כשיש `caseTitle` |
+| `propose_case` | `ref`, `clientId` (לקוח קיים), `title`, `caseType`, `court`, `caseNumber`, `opponent`, `notes`, `reason` | `create_matter` |
 | `proposal_status` | `refs` (עד 50) | מחזיר סטטוס, סיבת דחייה ושגיאת החלה |
 
 - **תיוק:** הקובץ עולה ל־Storage של המשרד כבר בהצעה (`<office>/documents/…`), ושורת המסמך ב־`docs` נרשמת רק באישור. דחייה מוחקת את הקובץ. בכרטיס יש "פתח את הקובץ" לבדיקה לפני אישור.
+- **לקוח ותיק (11.12.2026):** ירין כותב לאורי בוואטסאפ "תפתח לקוח... ותיק...", ונוצר כרטיס אחד עם אישור אחד. המזהים של הלקוח והתיק נקבעים כבר בהצעה (נגזרים מה־`ref`) ומוחזרים ב־`clientId` / `caseId`, כך שהמשרד יכול להציע לתייק מסמכים לתיק עוד לפני שאושר. אם קיים לקוח עם אותו טלפון או ת"ז, ההצעה מחזירה `existingClient`, הכרטיס מזהיר, והאישור פותח את התיק אצל הלקוח הקיים (תיבת סימון "צור בכל זאת לקוח חדש" עוקפת). האישור אידמפוטנטי: לחיצה שנייה לא יוצרת כפילות.
+- **"אשר ובצע את כולם":** כמה מסמכים מ"המשרד" לאותו תיק מקבלים כפתור אחד מעל הכרטיסים. כל מסמך עובר את אותו אישור בדיוק, אחד אחרי השני.
 - **תפוגה:** הצעה שלא טופלה פגה אחרי 30 יום (`ai-cron`, `reap`).
 - **לולאת הלמידה** של LexTrack לא לומדת מהצעות של "המשרד" (`learned_at` נקבע כבר בהכנסה).
 - **גוף הבקשה:** עד 8KB, חוץ מ־`propose_file` (עד 15MB).

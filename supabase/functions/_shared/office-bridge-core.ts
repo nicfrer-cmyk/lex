@@ -15,7 +15,7 @@ import type { CrmDb, CrmCase, CrmClient } from './db.ts';
 
 // client_details: כרטיס לקוח מלא (כולל ת"ז, כתובת והערות). במשרד רק אורי, ורק בפקודה של ירין מהמספר האישי שלו.
 export const READ_OPS = ['find_clients', 'find_cases', 'get_case', 'list_deadlines', 'list_docs', 'client_details'] as const;
-export const PROPOSE_OPS = ['propose_task', 'propose_deadline', 'propose_diary', 'propose_file'] as const;
+export const PROPOSE_OPS = ['propose_task', 'propose_deadline', 'propose_diary', 'propose_file', 'propose_client', 'propose_case'] as const;
 export const BRIDGE_OPS = [...READ_OPS, ...PROPOSE_OPS, 'proposal_status'] as const;
 export type BridgeOp = (typeof BRIDGE_OPS)[number];
 
@@ -67,6 +67,8 @@ export function parseBridgeRequest(body: unknown): BridgeRequest {
     propose_deadline: ['ref', 'title', 'date', 'time', 'caseId', 'notes', 'reason'],
     propose_diary: ['ref', 'caseId', 'text', 'reason'],
     propose_file: ['ref', 'caseId', 'name', 'category', 'notes', 'mime', 'contentBase64', 'reason'],
+    propose_client: ['ref', 'name', 'type', 'phone', 'email', 'idNum', 'address', 'notes', 'caseTitle', 'caseType', 'court', 'caseNumber', 'opponent', 'caseNotes', 'reason'],
+    propose_case: ['ref', 'clientId', 'title', 'caseType', 'court', 'caseNumber', 'opponent', 'notes', 'reason'],
     proposal_status: ['refs'],
   };
   const extra = Object.keys(params).filter((k) => !allowed[op as BridgeOp].includes(k));
@@ -117,6 +119,8 @@ export function runBridgeOp(db: CrmDb, req: BridgeRequest, today: string): unkno
     case 'propose_deadline':
     case 'propose_diary':
     case 'propose_file':
+    case 'propose_client':
+    case 'propose_case':
     case 'proposal_status':
       throw new BridgeInputError('פעולת הצעה לא רצה כאן (buildProposal / parseStatusRefs)');
     case 'find_clients': {
@@ -210,9 +214,12 @@ export const MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const DOC_CATEGORIES = ['תביעות וכתבי בי דין', 'התראות ומכתבים', 'חוזים ונספחים', 'פסקי דין', 'ראיות', 'אחר'];
 const TASK_PRIORITIES = ['urgent', 'normal', 'low'];
 
+export const CLIENT_TYPES = ['יחיד', 'חברה', 'עוסק מורשה'];
+export const CASE_TYPES = ['general', 'debt', 'litigation', 'contract'];
+
 export type Proposal = {
   ref: string;
-  actionType: 'create_task' | 'create_deadline' | 'add_diary_entry' | 'file_document';
+  actionType: 'create_task' | 'create_deadline' | 'add_diary_entry' | 'file_document' | 'create_client' | 'create_matter' | 'open_client_case';
   label: string;
   risk: 'low' | 'medium';
   reason: string;
@@ -220,7 +227,57 @@ export type Proposal = {
   clientId: string | null;
   payload: Record<string, unknown>;
   file?: { name: string; ext: string; mime: string; base64: string };
+  /** לקוח/תיק חדשים: המזהים שייווצרו באישור (נגזרים מה-ref), ולקוח קיים שנמצא כפול */
+  created?: { clientId?: string; caseId?: string; existingClient?: { id: string; name: string; by: 'phone' | 'idNum' } | null };
 };
+
+/** מזהה יציב לרשומה חדשה, נגזר מה-ref (אותה הצעה = אותו מזהה). אותיות וספרות בלבד, כמו uid() של LexTrack. */
+export function derivedId(kind: 'client' | 'case', ref: string): string {
+  // FNV-1a 64 ביט, פעמיים (שני seeds). סינכרוני, בלי תלות ב-crypto
+  const fnv = (seed: bigint) => {
+    let h = seed;
+    for (const ch of `${kind}|${ref}`) {
+      h ^= BigInt(ch.codePointAt(0) as number);
+      h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+    }
+    return h.toString(16).padStart(16, '0');
+  };
+  return `of${kind === 'client' ? 'c' : 'm'}${fnv(0xcbf29ce484222325n)}${fnv(0x84222325cbf29ce4n)}`.slice(0, 26);
+}
+
+/** ספרות בלבד; 972 בהתחלה הופך ל-0. */
+export function digitsOf(v: unknown): string {
+  const d = String(v ?? '').replace(/\D/g, '');
+  return d.startsWith('972') ? '0' + d.slice(3) : d;
+}
+
+/** לקוח קיים עם אותה ת"ז/ח.פ. או אותו טלפון (9 ספרות ומעלה). */
+export function findClientMatch(db: CrmDb, phone: string, idNum: string): { id: string; name: string; by: 'phone' | 'idNum' } | null {
+  const id = digitsOf(idNum).replace(/^0+/, '');
+  if (id.length >= 5) {
+    const c = db.clients.find((x) => digitsOf(x.idNum).replace(/^0+/, '') === id);
+    if (c) return { id: c.id, name: c.name, by: 'idNum' };
+  }
+  const ph = digitsOf(phone);
+  if (ph.length >= 9) {
+    const c = db.clients.find((x) => [x.phone, x.contactPhone].some((v) => digitsOf(v) === ph));
+    if (c) return { id: c.id, name: c.name, by: 'phone' };
+  }
+  return null;
+}
+
+function caseFields(p: Record<string, unknown>, title: string, notesKey: string) {
+  const caseType = str(p.caseType, 20, 'caseType') || 'general';
+  if (!CASE_TYPES.includes(caseType)) throw new BridgeInputError(`caseType חייב להיות אחד מ: ${CASE_TYPES.join(', ')}`);
+  return {
+    name: title,
+    caseType,
+    court: str(p.court, 120, 'court'),
+    number: str(p.caseNumber, 60, 'caseNumber'),
+    debtorName: str(p.opponent, 120, 'opponent'),
+    notes: str(p[notesKey], 2000, notesKey),
+  };
+}
 
 const REF_RE = /^[A-Za-z0-9:_-]{8,80}$/;
 
@@ -312,6 +369,54 @@ export function buildProposal(db: CrmDb, req: BridgeRequest, today: string): Pro
         caseId: c.id, clientId: c.client ?? null,
         payload: { ...base, caseId: c.id, name, cat: category, notes: str(p.notes, 2000, 'notes'), ext, mime, bytes },
         file: { name, ext, mime, base64: b64 },
+      };
+    }
+    case 'propose_client': {
+      const name = str(p.name, 120, 'name', true);
+      const type = str(p.type, 20, 'type') || 'יחיד';
+      if (!CLIENT_TYPES.includes(type)) throw new BridgeInputError(`type חייב להיות אחד מ: ${CLIENT_TYPES.join(', ')}`);
+      const phone = str(p.phone, 30, 'phone');
+      if (phone && !/^[+\d][\d\s()-]{6,24}$/.test(phone)) throw new BridgeInputError('phone לא תקין');
+      const email = str(p.email, 120, 'email');
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new BridgeInputError('email לא תקין');
+      const idNum = str(p.idNum, 20, 'idNum').replace(/[\s-]/g, '');
+      if (idNum && !/^\d{5,9}$/.test(idNum)) throw new BridgeInputError('idNum חייב להיות 5–9 ספרות (ת"ז או ח.פ.)');
+      const client = { id: derivedId('client', ref), name, type, phone, email, idNum, address: str(p.address, 200, 'address'), notes: str(p.notes, 2000, 'notes') };
+      const match = findClientMatch(db, phone, idNum);
+      const caseTitle = str(p.caseTitle, 200, 'caseTitle');
+      const by = match ? (match.by === 'idNum' ? 'אותה ת"ז/ח.פ.' : 'אותו טלפון') : '';
+      if (!caseTitle) {
+        return {
+          ref, actionType: 'create_client', risk: 'medium', reason,
+          label: `"המשרד": לקוח חדש: ${short(name, 50)}${match ? ` (קיים לקוח עם ${by}: ${short(match.name, 30)})` : ''}`,
+          caseId: null, clientId: match?.id ?? null,
+          payload: { ...base, ...client, matchClientId: match?.id ?? '', matchClientName: match?.name ?? '' },
+          created: { clientId: match?.id ?? client.id, existingClient: match },
+        };
+      }
+      const kase = { id: derivedId('case', ref), ...caseFields(p, caseTitle, 'caseNotes') };
+      return {
+        ref, actionType: 'open_client_case', risk: 'medium', reason,
+        label: match
+          ? `"המשרד": תיק חדש "${short(caseTitle, 40)}" ללקוח הקיים ${short(match.name, 30)} (${by})`
+          : `"המשרד": לקוח חדש ${short(name, 40)} + תיק "${short(caseTitle, 40)}"`,
+        caseId: null, clientId: match?.id ?? null,
+        payload: { ...base, client, case: kase, matchClientId: match?.id ?? '', matchClientName: match?.name ?? '' },
+        created: { clientId: match?.id ?? client.id, caseId: kase.id, existingClient: match },
+      };
+    }
+    case 'propose_case': {
+      const cid = str(p.clientId, 64, 'clientId', true);
+      const cl = db.clients.find((x) => x.id === cid);
+      if (!cl) throw new BridgeInputError('הלקוח לא נמצא ב-LexTrack');
+      const title = str(p.title, 200, 'title', true);
+      const kase = { id: derivedId('case', ref), ...caseFields(p, title, 'notes') };
+      return {
+        ref, actionType: 'create_matter', risk: 'medium', reason,
+        label: `"המשרד": תיק חדש "${short(title, 40)}" ללקוח ${short(cl.name, 30)}`,
+        caseId: null, clientId: cl.id,
+        payload: { ...base, ...kase, client: cl.id },
+        created: { clientId: cl.id, caseId: kase.id, existingClient: null },
       };
     }
     default:

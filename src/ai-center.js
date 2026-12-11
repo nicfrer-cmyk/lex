@@ -534,6 +534,7 @@ async function aiRenderApprovals(host) {
       אישור מחיל את הפעולה על המערכת; דחייה מוחקת אותה.
     </div>
     ${pending.length ? `<div class="ai-section-title">ממתינות לאישור (${pending.length})</div>` : ''}
+    ${AiOfficeFileGroups(pending)}
     ${pending.map(ApprovalCard).join('')}
     ${other.length ? `<div class="ai-section-title" style="margin-top:24px">טופלו לאחרונה</div>
       ${other.map(a => `<div class="ai-approval-mini">
@@ -562,6 +563,55 @@ function ApprovalRecipient(a, payload) {
       ${payload.subject ? `<div><strong>נושא:</strong> ${escapeHtml(payload.subject)}</div>` : ''}
     </div>
     ${mismatch ? `<div class="alert alert-danger" style="margin:8px 0">⚠ הנמען אינו כתובת/טלפון השמורים של הלקוח${cl && cl.name ? ' ' + escapeHtml(cl.name) : ''}. בדוק/י היטב לפני אישור.</div>` : ''}`;
+}
+
+// הצעות "המשרד" לפתיחת לקוח/תיק: תצוגה קריאה במקום JSON, ואזהרה על לקוח כפול
+const AI_OFFICE_ENTITY_TYPES = ['create_client', 'create_matter', 'open_client_case'];
+const AI_CASE_TYPE_LABELS = { debt: 'גבייה', litigation: 'ליטיגציה אזרחית', contract: 'חוזים והסכמים', general: 'כללי' };
+
+/** לקוח קיים עם אותה ת"ז/ח.פ. או אותו טלפון — אותו כלל כמו בגשר (findClientMatch). */
+function aiDigits(v) {
+  const d = String(v == null ? '' : v).replace(/\D/g, '');
+  return d.startsWith('972') ? '0' + d.slice(3) : d;
+}
+function aiFindClientMatch(cl) {
+  if (!cl || !db || !Array.isArray(db.clients)) return null;
+  const id = aiDigits(cl.idNum).replace(/^0+/, '');
+  if (id.length >= 5) {
+    const c = db.clients.find(x => aiDigits(x.idNum).replace(/^0+/, '') === id);
+    if (c) return { client: c, by: 'אותה ת"ז/ח.פ.' };
+  }
+  const ph = aiDigits(cl.phone);
+  if (ph.length >= 9) {
+    const c = db.clients.find(x => [x.phone, x.contactPhone].some(v => aiDigits(v) === ph));
+    if (c) return { client: c, by: 'אותו טלפון' };
+  }
+  return null;
+}
+
+function OfficeEntityPreview(a, raw) {
+  const row = (k, v) => v ? `<div><strong>${k}:</strong> ${escapeHtml(String(v))}</div>` : '';
+  const isOpen = a.action_type === 'open_client_case';
+  const cl = isOpen ? (raw.client || {}) : a.action_type === 'create_client' ? raw : null;
+  const cs = isOpen ? (raw.case || {}) : a.action_type === 'create_matter' ? raw : null;
+  const match = cl ? aiFindClientMatch(cl) : null;
+  let html = '<div class="ai-recipient" style="margin:10px 0;display:grid;gap:4px">';
+  if (cl) {
+    html += `<div style="font-weight:600">👤 לקוח</div>${row('שם', cl.name)}${row('סוג', cl.type)}${row('טלפון', cl.phone)}${row('ת"ז / ח.פ.', cl.idNum)}${row('מייל', cl.email)}${row('כתובת', cl.address)}${row('הערות', cl.notes)}`;
+  }
+  if (cs) {
+    const owner = a.action_type === 'create_matter' ? aiClientName(cs.client) : '';
+    html += `<div style="font-weight:600;margin-top:6px">📁 תיק</div>${row('שם התיק', cs.name)}${row('לקוח', owner)}${row('סוג', AI_CASE_TYPE_LABELS[cs.caseType] || cs.caseType)}${row('ערכאה', cs.court)}${row('מספר הליך', cs.number)}${row('צד שכנגד', cs.debtorName)}${row('הערות', cs.notes)}`;
+  }
+  html += '</div>';
+  if (match) {
+    html += `<div class="alert alert-warning" style="margin:8px 0">
+      ⚠ כבר קיים לקוח עם ${escapeHtml(match.by)}: <strong>${escapeHtml(match.client.name)}</strong>.
+      ${isOpen ? 'באישור, התיק ייפתח אצלו ולא ייווצר לקוח כפול.' : 'באישור לא ייווצר לקוח כפול.'}
+      <label style="display:block;margin-top:6px"><input type="checkbox" id="ai-force-new-${a.id}"> צור בכל זאת לקוח חדש</label>
+    </div>`;
+  }
+  return html;
 }
 
 function ApprovalCard(a) {
@@ -596,7 +646,7 @@ function ApprovalCard(a) {
 
     ${ApprovalRecipient(a, payload)}
 
-    ${content ? `<div class="form-group" style="margin-top:10px">
+    ${fromOffice && AI_OFFICE_ENTITY_TYPES.includes(a.action_type) ? OfficeEntityPreview(a, raw) : content ? `<div class="form-group" style="margin-top:10px">
       <label class="form-label">התוכן המוצע — ניתן לערוך לפני האישור</label>
       <textarea class="form-input ai-approval-text" id="ai-app-content-${a.id}"
         rows="${Math.min(16, Math.max(4, String(content).split('\n').length + 1))}">${escapeHtml(content)}</textarea>
@@ -614,6 +664,29 @@ function ApprovalCard(a) {
   </div>`;
 }
 
+// כמה מסמכים ש"המשרד" הציע לתייק באותו תיק (ירין שלח אותם יחד בוואטסאפ): כפתור אחד שמאשר את כולם.
+// כל מסמך עדיין עובר את אותו "אשר ובצע" בדיוק (claim אטומי, החלה, סימון), אחד אחרי השני.
+function aiOfficeFileGroupsOf(pending) {
+  const groups = {};
+  for (const a of pending) {
+    if (a.source !== 'office' || a.action_type !== 'file_document' || a.risk_level === 'critical' || !a.matter_id) continue;
+    (groups[a.matter_id] = groups[a.matter_id] || []).push(a.id);
+  }
+  return Object.entries(groups).filter(([, ids]) => ids.length > 1);
+}
+
+function AiOfficeFileGroups(pending) {
+  return aiOfficeFileGroupsOf(pending).map(([matterId, ids]) => `<div class="card ai-approval" style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+      <div><strong>${ids.length} מסמכים לתיוק בתיק ${escapeHtml(aiCaseName(matterId) || '')}</strong>
+        <div class="ai-muted">ירין שלח אותם יחד בוואטסאפ. אפשר לאשר את כולם, או כל אחד בנפרד למטה.</div></div>
+      <button class="btn btn-success" onclick="aiApproveMany(${escapeHtml(JSON.stringify(ids))})">✓ אשר ובצע את כולם</button>
+    </div>`).join('');
+}
+
+async function aiApproveMany(ids) {
+  for (const id of ids) await aiApproveAndApply(id);
+}
+
 async function aiApproveAndApply(id) {
   const card = document.getElementById('approval-' + id);
   const btns = card ? card.querySelectorAll('button') : [];
@@ -627,6 +700,8 @@ async function aiApproveAndApply(id) {
     const editEl = document.getElementById('ai-app-content-' + id);
     const editedContent = editEl ? editEl.value : null;
     const payload = Object.assign({}, a.proposed_payload || {});
+    const forceEl = document.getElementById('ai-force-new-' + id);
+    if (forceEl && forceEl.checked) payload._forceNewClient = true;
     const contentChanged = editedContent !== null && editedContent !== a.proposed_content;
     if (contentChanged) {
       if (payload.body !== undefined) payload.body = editedContent;
@@ -714,6 +789,67 @@ async function aiApproveAndApply(id) {
  *   • תאריכים מעורבים: due/date של משימות ואירועים הם YYYY-MM-DD, אבל
  *     cases.opened ו-docs.date הם "5.7.2026" בפורמט he-IL
  */
+/** מזהה שהגיע מבחוץ נשמר רק אם הוא בטוח (אותיות/ספרות) ופנוי; אחרת uid(). המזהים מוזרקים ל-onclick. */
+function aiSafeNewId(id, list) {
+  return (typeof id === 'string' && /^[A-Za-z0-9_-]{6,40}$/.test(id) && !list.some(x => x.id === id)) ? id : uid();
+}
+
+/** לקוח חדש, באותם שדות ש-saveClient כותב. לא שומר (saveDB אצל הקורא). */
+function aiCreateClient(p) {
+  const palette = [
+    ['rgba(37,99,235,0.15)', 'var(--accent2)'],
+    ['rgba(22,163,74,0.15)', 'var(--success)'],
+    ['rgba(217,119,6,0.15)', 'var(--warning)'],
+    ['rgba(220,38,38,0.15)', 'var(--danger)'],
+  ];
+  const [color, textColor] = palette[db.clients.length % 4];
+  const name = String(p.name || '');
+  const c = {
+    id: aiSafeNewId(p.id, db.clients), clientNumber: getNextClientNumber(), name,
+    type: ['יחיד', 'חברה', 'עוסק מורשה'].includes(p.type) ? p.type : 'יחיד',
+    phone: String(p.phone || ''), email: String(p.email || ''),
+    address: String(p.address || ''), idNum: String(p.idNum || ''), contact: '', contactPhone: '',
+    notes: String(p.notes || ''), color, textColor,
+    initials: name.split(' ').filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase(),
+  };
+  db.clients.push(c);
+  return c;
+}
+
+/** תיק חדש מהצעה של "המשרד": עם המזהה מההצעה, ופעם שנייה לא יוצרת כפילות. */
+function aiApplyOfficeMatter(p, clientId) {
+  if (p.id && db.cases.some(x => x.id === p.id)) return { message: 'התיק כבר נפתח' };
+  aiCreateMatter(Object.assign({}, p, { client: clientId }));
+  saveDB();
+  if (typeof renderCases === 'function' && currentPanel === 'cases') renderCases();
+  return { message: 'התיק נפתח' };
+}
+
+/** תיק חדש, באותם שדות ש-saveCase כותב. p.client חייב להיות לקוח קיים. לא שומר. */
+function aiCreateMatter(p) {
+  const clientId = p.client;
+  const caseType = CASE_STAGES[p.caseType] ? p.caseType : 'general';
+  const stages = CASE_STAGES[caseType];
+  const c = {
+    id: aiSafeNewId(p.id, db.cases), name: String(p.name || ''), caseType,
+    client: clientId, amount: Number(p.amount) || 0,
+    stage: stages.includes(p.stage) ? p.stage : stages[0],
+    status: 'active', number: String(p.number || ''), notes: String(p.notes || ''),
+    court: String(p.court || ''), courtNumber: '',
+    debtorName: String(p.debtorName || ''), debtorId: '', debtorAddress: '',
+    debtorPhone: '', debtorEmail: '', debtorType: 'יחיד', debtDesc: '',
+    feeType: 'percent', feePct: 15, feeFixed: 0, feeVat: 'yes',
+    expensesType: 'client', retainer: 0, feeNotes: '',
+    opened: new Date().toLocaleDateString('he-IL'),
+    diary: [{ text: 'התיק נפתח בהצעה מ"המשרד" ואושר', date: new Date().toLocaleString('he-IL') }],
+    legalDocs: {}, collected: 0,
+    caseSubNumber: getNextCaseSubNumber(clientId),
+    closedAt: null, trustCloseNote: '',
+  };
+  db.cases.unshift(c);
+  return c;
+}
+
 async function aiApplyApproval(a) {
   const p = a.edited_payload || a.proposed_payload || {};
   const type = a.action_type;
@@ -761,7 +897,36 @@ async function aiApplyApproval(a) {
       return { message: 'הרישום נוסף ליומן התיק' };
     }
 
+    case 'open_client_case': {
+      // לקוח חדש + תיק חדש בכרטיס אחד (הצעה מ"המשרד"). אותה הצעה פעמיים לא יוצרת כפילות.
+      const cl = p.client || {};
+      const cs = p.case || {};
+      if (cs.id && db.cases.some(x => x.id === cs.id)) return { message: 'התיק כבר נפתח' };
+      let client = null;
+      let linked = false;
+      if (cl.id) client = db.clients.find(x => x.id === cl.id) || null;
+      if (!client && !p._forceNewClient) {
+        const m = aiFindClientMatch(cl);
+        if (m) { client = m.client; linked = true; }
+      }
+      if (!client) client = aiCreateClient(cl);
+      aiCreateMatter(Object.assign({}, cs, { client: client.id }));
+      saveDB();
+      if (typeof renderCases === 'function' && currentPanel === 'cases') renderCases();
+      if (typeof renderClients === 'function' && currentPanel === 'clients') renderClients();
+      return { message: linked ? `התיק נפתח אצל הלקוח הקיים ${client.name}` : 'הלקוח והתיק נפתחו' };
+    }
+
     case 'create_client': {
+      if (a.source === 'office') {
+        if (p.id && db.clients.some(x => x.id === p.id)) return { message: 'הלקוח כבר קיים' };
+        const m = p._forceNewClient ? null : aiFindClientMatch(p);
+        if (m) return { message: `לא נוצר לקוח כפול: קיים ${m.client.name} (${m.by})` };
+        aiCreateClient(p);
+        saveDB();
+        if (typeof renderClients === 'function' && currentPanel === 'clients') renderClients();
+        return { message: 'הלקוח נוצר' };
+      }
       const palette = [
         ['rgba(37,99,235,0.15)', 'var(--accent2)'],
         ['rgba(22,163,74,0.15)', 'var(--success)'],
@@ -785,6 +950,7 @@ async function aiApplyApproval(a) {
     case 'create_matter': {
       const clientId = p.client || p.clientId || '';
       if (!db.clients.find(c => c.id === clientId)) throw new Error('הלקוח לא נמצא');
+      if (a.source === 'office') return aiApplyOfficeMatter(p, clientId);
       // caseType/stage come from the model's proposal — only known values are stored
       // (same rule as the in-app agent's createCase), never free text.
       const caseType = CASE_STAGES[p.caseType] ? p.caseType : 'debt';
