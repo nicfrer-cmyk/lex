@@ -503,7 +503,7 @@ test('find_docs: לפי שם בכל התיקים, ורק Word כשמבקשים',
   ];
   const run = (params) => runBridgeOp(d, parseBridgeRequest({ op: 'find_docs', params }), TODAY);
   assert.deepEqual(run({ q: 'ייפוי כוח' }).docs.map((x) => x.id), ['a', 'b', 'c']);
-  assert.deepEqual(run({ q: 'ייפוי כוח', wordOnly: true }).docs.map((x) => x.id), ['a']);
+  assert.deepEqual(run({ q: 'ייפוי כוח', wordOnly: true }).docs.map((x) => x.id), ['a', 'c']);
   assert.deepEqual(run({ q: 'ייפוי כוח לאון' }).docs.map((x) => x.id), ['b', 'c']); // לאון הוא הלקוח בתיק
   assert.deepEqual(run({ q: 'לאון' }).docs, []); // רק שם הלקוח, בלי התאמה בשם המסמך
   assert.ok(!JSON.stringify(run({ q: 'ייפוי כוח' })).includes('o/documents'));

@@ -222,7 +222,7 @@ export function runBridgeOp(db: CrmDb, req: BridgeRequest, today: string): unkno
       const wordOnly = bool(p.wordOnly, false, 'wordOnly');
       if (!words.length) throw new BridgeInputError('חסר q');
       const all = db.docs
-        .filter((d) => !wordOnly || fileExtOf(d) === 'docx')
+        .filter((d) => !wordOnly || ['docx', 'doc'].includes(fileExtOf(d)))
         .map((d) => {
           const k = db.cases.find((x) => x.id === d.caseId);
           const client = k ? db.clients.find((x) => x.id === k.client) : undefined;
