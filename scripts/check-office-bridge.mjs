@@ -65,6 +65,11 @@ const doNow = async (op, k, params) => {
   return call({ op: 'approve_proposal', params: { ref: ref(k) } });
 };
 
+const found = await call({ op: 'find_docs', params: { q: docs.json.result.docs[0].name } });
+check('find_docs: מוצא לפי שם, בלי נתיב אחסון', found.status === 200 && found.json.result.docs.length >= 1 && !JSON.stringify(found.json).includes('/documents/'), JSON.stringify(found));
+const noFile = await call({ op: 'get_file', params: { docId: 'no-such-doc' } });
+check('get_file: מסמך לא קיים נדחה', noFile.status === 400, JSON.stringify(noFile));
+
 const tasks = await call({ op: 'list_tasks', params: { caseId: 'cs-egged' } });
 const task = tasks.json?.result?.tasks?.[0];
 check('list_tasks: משימה פתוחה עם שם התיק', tasks.status === 200 && !!task?.id && !!task?.caseName, JSON.stringify(tasks));
