@@ -14,17 +14,22 @@
 import type { CrmDb, CrmCase, CrmClient } from './db.ts';
 
 // client_details: כרטיס לקוח מלא (כולל ת"ז, כתובת והערות). במשרד רק אורי, ורק בפקודה של ירין מהמספר האישי שלו.
-export const READ_OPS = ['find_clients', 'find_cases', 'get_case', 'list_deadlines', 'list_docs', 'client_details'] as const;
+// list_tasks: משימות לפי טקסט או תיק, כולל באיחור ובלי תאריך (list_deadlines מחזיר רק מהיום והלאה).
+export const READ_OPS = ['find_clients', 'find_cases', 'get_case', 'list_deadlines', 'list_docs', 'list_tasks', 'client_details'] as const;
 // propose_case_status: שינוי סטטוס תיק (פעיל/דחוף/ממתין/סגור) בהוראה של ירין (החלטה 11.12.2026). לא מחיקה.
-export const PROPOSE_OPS = ['propose_task', 'propose_deadline', 'propose_diary', 'propose_file', 'propose_client', 'propose_case', 'propose_case_status'] as const;
+export const PROPOSE_OPS = ['propose_task', 'propose_deadline', 'propose_diary', 'propose_file', 'propose_client', 'propose_case', 'propose_case_status', 'propose_task_update', 'propose_case_update', 'propose_client_update'] as const;
+// propose_*_update (12.12.2026, החלטת ירין): משימה (בוצעה/תאריך יעד), פרטי תיק (שלב, מספרים, ערכאה, צד שכנגד) וטלפון/מייל של לקוח.
+// לא מוחקים ערך, ולא נוגעים במועדים שביומן, בנאמנות, בשכר טרחה או בסכומים.
 // approve_proposal: ירין אישר בוואטסאפ ("מאשר") הצעה של "המשרד", והגשר מבצע אותה ב-LexTrack בעצמו (החלטה 11.12.2026).
-export const BRIDGE_OPS = [...READ_OPS, ...PROPOSE_OPS, 'proposal_status', 'approve_proposal'] as const;
+// list_proposals / withdraw_proposal: ההצעות של "המשרד" שעוד מחכות, וביטול של הצעה כזו בהוראת ירין (כמו "דחה" במסך האישורים).
+export const BRIDGE_OPS = [...READ_OPS, ...PROPOSE_OPS, 'proposal_status', 'approve_proposal', 'list_proposals', 'withdraw_proposal'] as const;
 export type BridgeOp = (typeof BRIDGE_OPS)[number];
 
 export class BridgeInputError extends Error {}
 
 const MAX_Q = 80;
 const MAX_RESULTS = 20;
+const MAX_TASKS = 40;
 
 function str(v: unknown, max: number, field: string, required = false): string {
   if (v === undefined || v === null || v === '') {
@@ -65,6 +70,7 @@ export function parseBridgeRequest(body: unknown): BridgeRequest {
     get_case: ['id'],
     list_deadlines: ['days', 'caseId'],
     list_docs: ['caseId'],
+    list_tasks: ['q', 'caseId', 'includeDone'],
     propose_task: ['ref', 'text', 'due', 'caseId', 'priority', 'notes', 'reason'],
     propose_deadline: ['ref', 'title', 'date', 'time', 'caseId', 'notes', 'reason'],
     propose_diary: ['ref', 'caseId', 'text', 'reason'],
@@ -72,8 +78,13 @@ export function parseBridgeRequest(body: unknown): BridgeRequest {
     propose_client: ['ref', 'name', 'type', 'phone', 'email', 'idNum', 'address', 'notes', 'caseTitle', 'caseType', 'court', 'caseNumber', 'opponent', 'caseNotes', 'reason'],
     propose_case: ['ref', 'clientId', 'title', 'caseType', 'court', 'caseNumber', 'opponent', 'notes', 'reason'],
     propose_case_status: ['ref', 'caseId', 'status', 'trustNote', 'reason'],
+    propose_task_update: ['ref', 'taskId', 'done', 'due', 'reason'],
+    propose_case_update: ['ref', 'caseId', 'stage', 'caseNumber', 'courtNumber', 'court', 'opponent', 'reason'],
+    propose_client_update: ['ref', 'clientId', 'phone', 'email', 'reason'],
     proposal_status: ['refs'],
     approve_proposal: ['ref'],
+    list_proposals: ['caseId'],
+    withdraw_proposal: ['ref', 'reason'],
   };
   const extra = Object.keys(params).filter((k) => !allowed[op as BridgeOp].includes(k));
   if (extra.length) throw new BridgeInputError(`פרמטרים לא מוכרים: ${extra.join(', ')}`);
@@ -109,6 +120,7 @@ function caseView(c: CrmCase, db: CrmDb) {
     caseType: c.caseType || null,
     court: c.court || null,
     number: c.number || null,
+    courtNumber: c.courtNumber || null,
     opponent: c.debtorName || null,
     client: client ? { id: client.id, name: client.name } : null,
   };
@@ -126,8 +138,13 @@ export function runBridgeOp(db: CrmDb, req: BridgeRequest, today: string): unkno
     case 'propose_client':
     case 'propose_case':
     case 'propose_case_status':
+    case 'propose_task_update':
+    case 'propose_case_update':
+    case 'propose_client_update':
     case 'proposal_status':
     case 'approve_proposal':
+    case 'list_proposals':
+    case 'withdraw_proposal':
       throw new BridgeInputError('פעולת הצעה לא רצה כאן (buildProposal / parseStatusRefs)');
     case 'find_clients': {
       const q = str(p.q, MAX_Q, 'q', true);
@@ -194,6 +211,23 @@ export function runBridgeOp(db: CrmDb, req: BridgeRequest, today: string): unkno
       const docs = db.docs.filter((d) => d.caseId === caseId).map((d) => ({ id: d.id, name: d.name, category: d.cat || null, date: d.date || null, ext: d.ext || null }));
       return { docs };
     }
+    case 'list_tasks': {
+      const words = norm(str(p.q, MAX_Q, 'q')).split(' ').filter(Boolean);
+      const caseId = str(p.caseId, 64, 'caseId');
+      const includeDone = bool(p.includeDone, false, 'includeDone');
+      const all = db.tasks
+        .filter((t) => (includeDone || !t.done) && (!caseId || t.caseId === caseId))
+        .map((t) => {
+          const k = t.caseId ? db.cases.find((x) => x.id === t.caseId) : undefined;
+          const client = k ? db.clients.find((x) => x.id === k.client) : undefined;
+          const hay = norm(`${t.text} ${k?.name ?? ''} ${client?.name ?? ''}`);
+          return { hit: words.every((w) => hay.includes(w)), view: { id: t.id, text: t.text, due: t.due || null, priority: t.priority || null, done: !!t.done, overdue: !t.done && !!t.due && t.due < today, caseId: t.caseId || null, caseName: k?.name ?? null } };
+        })
+        .filter((x) => x.hit)
+        .map((x) => x.view)
+        .sort((a, b) => Number(a.done) - Number(b.done) || (a.due ?? '9999').localeCompare(b.due ?? '9999'));
+      return { tasks: all.slice(0, MAX_TASKS), total: all.length };
+    }
   }
 }
 
@@ -245,7 +279,7 @@ function trustCloseError(balance: number) {
 
 export type Proposal = {
   ref: string;
-  actionType: 'create_task' | 'create_deadline' | 'add_diary_entry' | 'file_document' | 'create_client' | 'create_matter' | 'open_client_case' | 'update_case_status';
+  actionType: 'create_task' | 'create_deadline' | 'add_diary_entry' | 'file_document' | 'create_client' | 'create_matter' | 'open_client_case' | 'update_case_status' | 'update_task' | 'update_case_details' | 'update_client_details';
   label: string;
   risk: 'low' | 'medium';
   reason: string;
@@ -254,8 +288,50 @@ export type Proposal = {
   payload: Record<string, unknown>;
   file?: { name: string; ext: string; mime: string; base64: string };
   /** לקוח/תיק חדשים: המזהים שייווצרו באישור (נגזרים מה-ref), ולקוח קיים שנמצא כפול */
-  created?: { clientId?: string; caseId?: string; existingClient?: { id: string; name: string; by: 'phone' | 'idNum' } | null };
+  created?: { clientId?: string; caseId?: string; existingClient?: { id: string; name: string; by: 'phone' | 'idNum' } | null; samePhone?: { id: string; name: string } | null };
 };
+
+/** השדות ש"המשרד" יכול לעדכן בתיק ובלקוח, עם השם שלהם במסך. כל שדה אחר לא נוגעים בו. */
+export const CASE_UPDATE_FIELDS: Record<string, string> = { stage: 'שלב', number: 'מספר תיק', courtNumber: 'מס\' תיק בביהמ"ש / הוצל"פ', court: 'ערכאה', debtorName: 'צד שכנגד' };
+export const CLIENT_UPDATE_FIELDS: Record<string, string> = { phone: 'טלפון', email: 'מייל' };
+
+const changeText = (label: string, from: string, to: string) => (from ? `${label} מ"${from}" ל"${to}"` : `${label}: "${to}"`);
+
+/** מה באמת משתנה: רק שדות מהרשימה, רק ערך לא ריק, ורק אם הוא שונה ממה שרשום. */
+function fieldChanges(target: Record<string, unknown>, labels: Record<string, string>, want: Record<string, unknown>) {
+  const changes: Record<string, string> = {};
+  const from: Record<string, string> = {};
+  for (const k of Object.keys(labels)) {
+    const to = typeof want[k] === 'string' ? (want[k] as string).trim() : '';
+    const cur = typeof target[k] === 'string' ? (target[k] as string) : '';
+    if (to && to !== cur) { changes[k] = to; from[k] = cur; }
+  }
+  return { changes, from, text: Object.keys(changes).map((k) => changeText(labels[k], from[k], changes[k])).join(', ') };
+}
+
+/** השלבים של התיק לפי הסוג שלו, כמו getCaseStages ב-app.js (תיק ישן בלי סוג = גבייה). */
+const stagesOf = (c: CrmCase) => STAGES[String(c.caseType)] || STAGES.debt;
+
+/** שם השלב כמו שהוא כתוב ב-LexTrack. סימני פיסוק לא משנים ("גישור/פשרה"). "סגור" הוא סטטוס, עם הכללים שלו. */
+function stageName(c: CrmCase, v: string): string {
+  if (!v) return '';
+  const letters = (t: string) => t.toLowerCase().replace(/[^\u05d0-\u05eaa-z0-9]/g, '');
+  if (letters(v) === 'סגור') throw new BridgeInputError('לסגירת תיק משנים את הסטטוס (propose_case_status), לא את השלב');
+  const hit = stagesOf(c).find((x) => letters(x) === letters(v));
+  if (!hit) throw new BridgeInputError(`אין שלב כזה בתיק. השלבים: ${stagesOf(c).filter((x) => x !== 'סגור').join(', ')}`);
+  return hit;
+}
+
+function phoneOf(v: unknown): string {
+  const phone = str(v, 30, 'phone');
+  if (phone && !/^[+\d][\d\s()-]{6,24}$/.test(phone)) throw new BridgeInputError('phone לא תקין');
+  return phone;
+}
+function emailOf(v: unknown): string {
+  const email = str(v, 120, 'email');
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new BridgeInputError('email לא תקין');
+  return email;
+}
 
 /** מזהה יציב לרשומה חדשה, נגזר מה-ref (אותה הצעה = אותו מזהה). אותיות וספרות בלבד, כמו uid() של LexTrack. */
 export function derivedId(kind: 'client' | 'case', ref: string): string {
@@ -324,6 +400,7 @@ function caseRef(db: CrmDb, v: unknown, required: boolean): CrmCase | null {
   return c;
 }
 
+const dmy = (iso: string) => iso.split('-').reverse().join('/');
 const short = (t: string, n = 60) => (t.length > n ? t.slice(0, n - 1) + '…' : t);
 const safeName = (t: string) => t.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/\s+/g, ' ').trim();
 
@@ -401,10 +478,8 @@ export function buildProposal(db: CrmDb, req: BridgeRequest, today: string): Pro
       const name = str(p.name, 120, 'name', true);
       const type = str(p.type, 20, 'type') || 'יחיד';
       if (!CLIENT_TYPES.includes(type)) throw new BridgeInputError(`type חייב להיות אחד מ: ${CLIENT_TYPES.join(', ')}`);
-      const phone = str(p.phone, 30, 'phone');
-      if (phone && !/^[+\d][\d\s()-]{6,24}$/.test(phone)) throw new BridgeInputError('phone לא תקין');
-      const email = str(p.email, 120, 'email');
-      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new BridgeInputError('email לא תקין');
+      const phone = phoneOf(p.phone);
+      const email = emailOf(p.email);
       const idNum = str(p.idNum, 20, 'idNum').replace(/[\s-]/g, '');
       if (idNum && !/^\d{5,9}$/.test(idNum)) throw new BridgeInputError('idNum חייב להיות 5–9 ספרות (ת"ז או ח.פ.)');
       const client = { id: derivedId('client', ref), name, type, phone, email, idNum, address: str(p.address, 200, 'address'), notes: str(p.notes, 2000, 'notes') };
@@ -461,6 +536,63 @@ export function buildProposal(db: CrmDb, req: BridgeRequest, today: string): Pro
         payload: { ...base, caseId: c.id, status, from, trustNote },
       };
     }
+    case 'propose_task_update': {
+      const id = str(p.taskId, 64, 'taskId', true);
+      const t = db.tasks.find((x) => x.id === id);
+      if (!t) throw new BridgeInputError('המשימה לא נמצאה ב-LexTrack');
+      const was = !!t.done;
+      const done = bool(p.done, was, 'done');
+      const due = isoDate(p.due, 'due', false, today);
+      if (due && done) throw new BridgeInputError('המשימה מסומנת כבוצעה. כדי לקבוע לה תאריך יעד צריך לפתוח אותה מחדש (done=false)');
+      const newDue = due && due !== (t.due || '') ? due : '';
+      if (done === was && !newDue) throw new BridgeInputError(due ? 'זה כבר תאריך היעד של המשימה' : was ? 'המשימה כבר מסומנת כבוצעה' : 'צריך done או due');
+      const what = [done !== was ? (done ? 'בוצעה' : 'נפתחה מחדש') : '', newDue ? `תאריך יעד ${dmy(newDue)}` : ''].filter(Boolean).join(', ');
+      const c = t.caseId ? db.cases.find((x) => x.id === t.caseId) : undefined;
+      return {
+        ref, actionType: 'update_task', risk: 'low', reason,
+        label: `"המשרד": משימה "${short(t.text)}": ${what}`,
+        caseId: c?.id ?? null, clientId: c?.client ?? null,
+        payload: { ...base, taskId: t.id, text: t.text, done, due: newDue, from: { done: was, due: t.due || '' } },
+      };
+    }
+    case 'propose_case_update': {
+      const c = caseRef(db, p.caseId, true) as CrmCase;
+      const want = {
+        stage: stageName(c, str(p.stage, 40, 'stage')),
+        number: str(p.caseNumber, 60, 'caseNumber'),
+        courtNumber: str(p.courtNumber, 60, 'courtNumber'),
+        court: str(p.court, 120, 'court'),
+        debtorName: str(p.opponent, 120, 'opponent'),
+      };
+      if (!Object.values(want).some(Boolean)) throw new BridgeInputError('צריך לפחות אחד מ: stage, caseNumber, courtNumber, court, opponent');
+      const { changes, from, text } = fieldChanges(c, CASE_UPDATE_FIELDS, want);
+      if (!text) throw new BridgeInputError('הפרטים האלה כבר רשומים כך בתיק');
+      return {
+        ref, actionType: 'update_case_details', risk: 'medium', reason,
+        label: `"המשרד": התיק ${short(c.name, 40)}: ${short(text, 160)}`,
+        caseId: c.id, clientId: c.client ?? null,
+        payload: { ...base, caseId: c.id, changes, from },
+      };
+    }
+    case 'propose_client_update': {
+      const id = str(p.clientId, 64, 'clientId', true);
+      const cl = db.clients.find((x) => x.id === id);
+      if (!cl) throw new BridgeInputError('הלקוח לא נמצא ב-LexTrack');
+      const want = { phone: phoneOf(p.phone), email: emailOf(p.email) };
+      if (!want.phone && !want.email) throw new BridgeInputError('צריך phone או email');
+      const { changes, from, text } = fieldChanges(cl, CLIENT_UPDATE_FIELDS, want);
+      if (!text) throw new BridgeInputError('הפרטים האלה כבר רשומים כך אצל הלקוח');
+      // אותו טלפון אצל לקוח אחר: לא חוסמים (בני זוג, מנהל של כמה חברות), אבל אומרים
+      const ph = changes.phone ? digitsOf(changes.phone) : '';
+      const same = ph.length >= 9 ? db.clients.find((x) => x.id !== cl.id && [x.phone, x.contactPhone].some((v) => digitsOf(v) === ph)) : undefined;
+      return {
+        ref, actionType: 'update_client_details', risk: 'medium', reason,
+        label: `"המשרד": הלקוח ${short(cl.name, 40)}: ${short(text, 160)}`,
+        caseId: null, clientId: cl.id,
+        payload: { ...base, clientId: cl.id, changes, from },
+        created: { samePhone: same ? { id: same.id, name: same.name } : null },
+      };
+    }
     default:
       throw new BridgeInputError('לא פעולת הצעה');
   }
@@ -474,6 +606,32 @@ export function parseStatusRefs(req: BridgeRequest): string[] {
   return [...new Set(refs as string[])];
 }
 
+/** list_proposals: תיק אחד, או כל ההצעות שמחכות. */
+export const parseListProposals = (req: BridgeRequest) => ({ caseId: str(req.params.caseId, 64, 'caseId') });
+
+/** withdraw_proposal: ה-ref, והסיבה כמו שהיא תופיע ליד "נדחה" במסך האישורים. */
+export function parseWithdraw(req: BridgeRequest): { ref: string; reason: string } {
+  const [ref] = parseStatusRefs({ op: req.op, params: { refs: [req.params.ref] } });
+  const why = str(req.params.reason, 300, 'reason');
+  return { ref, reason: `בוטל בוואטסאפ בהוראת ירין${why ? `: ${why}` : ''}` };
+}
+
+export type PendingRow = { action_type: string; action_label: string | null; matter_id: string | null; requested_at: string; proposed_payload: Record<string, unknown> | null };
+
+/** ההצעות שמחכות, בלי תוכן ההצעה עצמה (בהצעת לקוח יש ת"ז): מה מציעים, לאיזה תיק ומתי. */
+export function pendingView(rows: PendingRow[], db: CrmDb) {
+  return rows
+    .filter((a) => typeof a.proposed_payload?._ref === 'string')
+    .map((a) => ({
+      ref: a.proposed_payload?._ref as string,
+      what: (a.action_label || a.action_type).replace(/^"המשרד": /, ''),
+      type: a.action_type,
+      caseId: a.matter_id || null,
+      caseName: (a.matter_id && db.cases.find((x) => x.id === a.matter_id)?.name) || null,
+      requestedAt: a.requested_at,
+    }));
+}
+
 /** הדלי של docs.ext שהמסכים של LexTrack מכירים (getExt ב-app.js). */
 export const docExtBucket = (ext: string) => (ext === 'pdf' ? 'pdf' : ext === 'doc' || ext === 'docx' ? 'doc' : 'img');
 
@@ -484,7 +642,7 @@ export const docExtBucket = (ext: string) => (ext === 'pdf' ? 'pdf' : ext === 'd
 // (בדיקת גרסה), והדפדפן הפתוח ממזג את השינוי בשמירה הבאה שלו (db-merge.js), בלי לדרוס.
 
 /** סוגי ההצעות של "המשרד" שאפשר לאשר מהוואטסאפ. */
-export const OFFICE_APPLY_TYPES = ['open_client_case', 'create_client', 'create_matter', 'file_document', 'create_task', 'create_deadline', 'add_diary_entry', 'update_case_status'];
+export const OFFICE_APPLY_TYPES = ['open_client_case', 'create_client', 'create_matter', 'file_document', 'create_task', 'create_deadline', 'add_diary_entry', 'update_case_status', 'update_task', 'update_case_details', 'update_client_details'];
 
 const STAGES: Record<string, string[]> = {
   debt: ['איסוף מסמכים', 'התראה ראשונה', 'גישור', 'כתב תביעה', 'דיון', 'הוצאה לפועל', 'סגור'],
@@ -637,6 +795,43 @@ export function applyOfficeProposal(db: CrmDb, actionType: string, payload: Reco
       if (!Array.isArray(c.diary)) c.diary = [];
       c.diary.push({ text: `הסטטוס שונה מ"${CASE_STATUS_HE[from]}" ל"${CASE_STATUS_HE[to]}" בהוראת ירין בוואטסאפ ("המשרד")`, date: heDateTime(now) });
       return { message: to === 'closed' ? 'התיק נסגר' : `התיק עבר למצב "${CASE_STATUS_HE[to]}"`, caseId: c.id };
+    }
+    case 'update_task': {
+      // כמו toggleTask ב-app.js: done ו-completedAt ביחד
+      const t = db.tasks.find((x) => x.id === p.taskId);
+      if (!t) throw new BridgeInputError('המשימה לא נמצאה');
+      const out: string[] = [];
+      if (typeof p.done === 'boolean' && p.done !== !!t.done) {
+        t.done = p.done;
+        t.completedAt = p.done ? now.toISOString() : null;
+        out.push(p.done ? 'סומנה כבוצעה' : 'נפתחה מחדש');
+      }
+      const due = s(p.due);
+      if (due && due !== (t.due || '')) {
+        out.push(t.due ? `תאריך היעד עבר מ-${dmy(t.due)} ל-${dmy(due)}` : `תאריך היעד ${dmy(due)}`);
+        t.due = due;
+      }
+      return { message: `המשימה "${short(t.text)}": ${out.join(', ') || 'כבר במצב הזה'}`, ...(t.caseId ? { caseId: t.caseId } : {}) };
+    }
+    case 'update_case_details': {
+      const c = db.cases.find((x) => x.id === p.caseId);
+      if (!c) throw new BridgeInputError('התיק לא נמצא');
+      const want = { ...((p.changes || {}) as Record<string, unknown>) };
+      if (want.stage) want.stage = stageName(c, s(want.stage));
+      const { changes, text } = fieldChanges(c, CASE_UPDATE_FIELDS, want);
+      if (!text) return { message: 'הפרטים כבר רשומים כך בתיק', caseId: c.id };
+      Object.assign(c, changes);
+      if (!Array.isArray(c.diary)) c.diary = [];
+      c.diary.push({ text: `עודכן בהוראת ירין בוואטסאפ ("המשרד"): ${text}`, date: heDateTime(now) });
+      return { message: `עודכן בתיק ${c.name}: ${text}`, caseId: c.id };
+    }
+    case 'update_client_details': {
+      const cl = db.clients.find((x) => x.id === p.clientId);
+      if (!cl) throw new BridgeInputError('הלקוח לא נמצא');
+      const { changes, text } = fieldChanges(cl, CLIENT_UPDATE_FIELDS, (p.changes || {}) as Record<string, unknown>);
+      if (!text) return { message: 'הפרטים כבר רשומים כך אצל הלקוח', clientId: cl.id };
+      Object.assign(cl, changes);
+      return { message: `עודכן אצל ${cl.name}: ${text}`, clientId: cl.id };
     }
     default:
       throw new BridgeInputError('אי אפשר לאשר את סוג ההצעה הזה מהוואטסאפ');

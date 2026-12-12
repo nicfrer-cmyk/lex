@@ -466,3 +466,31 @@ test('update_case_status ("המשרד"): אותה תוצאה כמו saveCase, ו
   await app.aiApplyApproval({ action_type: 'update_case_status', proposed_payload: { caseId: 'case1', status: 'closed', trustNote: 'הוחזרה ללקוח' } });
   assert.equal(c.trustCloseNote, 'הוחזרה ללקוח');
 });
+
+test('עדכונים מ"המשרד" במסך האישורים: משימה, פרטי תיק ופרטי לקוח, כמו בגשר', async () => {
+  const app = loadBoth();
+  const db = freshDb(app);
+  db.cases.push({ id: 'case1', name: 'תיק', client: 'cl1', caseType: 'general', stage: 'פתיחה', status: 'active', amount: 100, diary: [] });
+  db.clients.push({ id: 'cl1', name: 'לקוח בדיקה', phone: '050-0000001', email: '', idNum: '1' });
+  db.tasks.push({ id: 't1', text: 'לבדוק', due: '2026-12-05', done: false });
+  const apply = (action_type, proposed_payload) => app.aiApplyApproval({ action_type, source: 'office', proposed_payload });
+
+  await apply('update_task', { taskId: 't1', done: true, due: '' });
+  assert.equal(db.tasks[0].done, true);
+  assert.ok(!Number.isNaN(Date.parse(db.tasks[0].completedAt)), 'completedAt נדרש לדוחות');
+  assert.equal(db.tasks[0].due, '2026-12-05');
+  await apply('update_task', { taskId: 't1', done: false, due: '2026-12-20' });
+  assert.deepEqual([db.tasks[0].done, db.tasks[0].completedAt, db.tasks[0].due], [false, null, '2026-12-20']);
+
+  await apply('update_case_details', { caseId: 'case1', changes: { stage: 'דיון', court: 'שלום', amount: '5', status: 'closed' } });
+  const c = db.cases[0];
+  assert.deepEqual([c.stage, c.court, c.amount, c.status], ['דיון', 'שלום', 100, 'active']);
+  assert.match(c.diary[0].text, /שלב מ"פתיחה" ל"דיון"/);
+  assert.equal(app.daysSinceHE(c.diary[0].date), 0);
+  await assert.rejects(() => apply('update_case_details', { caseId: 'case1', changes: { stage: 'סגור' } }), /השלב לא מתאים/);
+  await assert.rejects(() => apply('update_case_details', { caseId: 'case1', changes: { stage: 'הוכחות' } }), /השלב לא מתאים/);
+
+  await apply('update_client_details', { clientId: 'cl1', changes: { phone: '050-0000009', idNum: '999' } });
+  assert.deepEqual([db.clients[0].phone, db.clients[0].idNum], ['050-0000009', '1']);
+  assert.equal(app.__test.saves(), 4);
+});

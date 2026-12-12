@@ -3,6 +3,8 @@
 // כשעורך הדין מאשר אותן במסך האישורים בדפדפן.
 // approve_proposal (11.12.2026, החלטת ירין): ירין אישר בוואטסאפ, והגשר מבצע את ההצעה בעצמו. זו הכתיבה
 // היחידה של הגשר ל-app_data: דרך saveOfficeDb (בדיקת גרסה), כמו webhook-whatsapp, והדפדפן ממזג.
+// list_proposals / withdraw_proposal (12.12.2026, החלטת ירין): מה מחכה לאישור, וביטול של הצעה שעוד מחכה. רק הצעות
+// של "המשרד" (source='office'), ורק pending: הצעה שבוצעה לא מתבטלת, וה-CRM לא משתנה.
 //
 // אבטחה:
 //  • לא JWT של משתמש: הקורא הוא שרת. נפרס עם --no-verify-jwt, וההזדהות היא סוד משותף
@@ -17,7 +19,7 @@ import { admin, loadOfficeDb, saveOfficeDb } from '../_shared/db.ts';
 import { timingSafeEqual } from '../_shared/crypto.ts';
 import { audit } from '../_shared/audit.ts';
 import { todayISO } from '../_shared/security.ts';
-import { applyOfficeProposal, BridgeInputError, buildProposal, isProposeOp, OFFICE_APPLY_TYPES, parseBridgeRequest, parseStatusRefs, runBridgeOp, type ApplyResult, type Proposal } from '../_shared/office-bridge-core.ts';
+import { applyOfficeProposal, BridgeInputError, buildProposal, isProposeOp, OFFICE_APPLY_TYPES, parseBridgeRequest, parseListProposals, parseStatusRefs, parseWithdraw, pendingView, runBridgeOp, type ApplyResult, type PendingRow, type Proposal } from '../_shared/office-bridge-core.ts';
 
 const SECRET = Deno.env.get('OFFICE_BRIDGE_SECRET') || '';
 const OFFICE_ID = Deno.env.get('OFFICE_BRIDGE_OFFICE_ID') || '';
@@ -77,7 +79,18 @@ Deno.serve(async (req) => {
       await audit(sb, { officeId: OFFICE_ID, actorType: 'webhook', actorId: 'ashwal-office', action: 'office_bridge.approve_proposal', entityType: 'ai_approval', entityId: result.id, after: { status: result.status, via: 'whatsapp_owner' } });
       return reply({ ok: true, op: request.op, result });
     }
+    if (request.op === 'withdraw_proposal') {
+      const { ref, reason } = parseWithdraw(request);
+      const result = await withdrawProposal(sb, ref, reason);
+      await audit(sb, { officeId: OFFICE_ID, actorType: 'webhook', actorId: 'ashwal-office', action: 'office_bridge.withdraw_proposal', entityType: 'ai_approval', entityId: result.id, after: { status: result.status, via: 'whatsapp_owner' } });
+      return reply({ ok: true, op: request.op, result });
+    }
     const db = await loadOfficeDb(sb, OFFICE_ID);
+    if (request.op === 'list_proposals') {
+      const result = { proposals: pendingView(await pendingProposals(sb, parseListProposals(request).caseId), db) };
+      await audit(sb, { officeId: OFFICE_ID, actorType: 'webhook', actorId: 'ashwal-office', action: 'office_bridge.list_proposals', after: { count: result.proposals.length } });
+      return reply({ ok: true, op: request.op, result });
+    }
     if (isProposeOp(request.op)) {
       const proposal = buildProposal(db, request, todayISO());
       // לקוח/תיק חדשים: המשרד מקבל מראש את המזהים שייווצרו באישור (ולקוח כפול, אם נמצא)
@@ -189,6 +202,42 @@ async function approveProposal(sb: Admin, ref: string): Promise<ApplyResult & { 
   }
   await sb.from('ai_approvals').update({ status: 'applied', applied_at: new Date().toISOString() }).eq('id', row.id);
   return { id: row.id, status: 'applied', ...result };
+}
+
+/** ההצעות של "המשרד" שעוד מחכות לאישור, מהחדשה לישנה. */
+async function pendingProposals(sb: Admin, caseId: string): Promise<PendingRow[]> {
+  let q = sb.from('ai_approvals').select('action_type, action_label, matter_id, requested_at, proposed_payload')
+    .eq('office_id', OFFICE_ID).eq('source', 'office').eq('status', 'pending');
+  if (caseId) q = q.eq('matter_id', caseId);
+  const { data, error } = await q.order('requested_at', { ascending: false }).limit(50);
+  if (error) throw new Error(`ai_approvals: ${error.message}`);
+  return (data ?? []) as PendingRow[];
+}
+
+/**
+ * ירין ביטל בוואטסאפ הצעה שעוד מחכה: אותו דבר כמו "דחה" במסך האישורים (aiRejectApproval), כולל מחיקת הקובץ
+ * שהועלה מראש להצעת תיוק. אטומי: pending → rejected. הצעה שכבר בוצעה לא נוגעים בה.
+ */
+async function withdrawProposal(sb: Admin, ref: string, reason: string): Promise<{ id: string; status: string; message: string; what: string }> {
+  const { data: row, error: readErr } = await sb.from('ai_approvals').select('id, status, action_type, action_label, proposed_payload')
+    .eq('office_id', OFFICE_ID).eq('source', 'office').eq('proposed_payload->>_ref', ref).maybeSingle();
+  if (readErr) throw new Error(`ai_approvals: ${readErr.message}`);
+  if (!row) throw new BridgeInputError('ההצעה לא נמצאה');
+  const what = String(row.action_label || row.action_type).replace(/^"המשרד": /, '');
+  if (row.status === 'rejected') return { id: row.id, status: 'rejected', message: 'ההצעה כבר בוטלה', what };
+  if (row.status === 'applied') throw new BridgeInputError('ההצעה כבר בוצעה ב-LexTrack, ואי אפשר לבטל אותה');
+  if (row.status !== 'pending') throw new BridgeInputError(`אי אפשר לבטל: ההצעה במצב ${row.status}`);
+  const { data: claimed, error } = await sb.from('ai_approvals')
+    .update({ status: 'rejected', rejected_at: new Date().toISOString(), rejection_reason: reason })
+    .eq('id', row.id).eq('status', 'pending').select('id');
+  if (error) throw new Error(`ai_approvals: ${error.message}`);
+  if (!claimed?.length) throw new BridgeInputError('ההצעה טופלה במקביל במסך האישורים');
+  const path = String((row.proposed_payload as Record<string, unknown>)?.filePath ?? '');
+  if (row.action_type === 'file_document' && path.startsWith(`${OFFICE_ID}/documents/`)) {
+    const { error: rmErr } = await sb.storage.from(BUCKET).remove([path]);
+    if (rmErr) console.error('[office-bridge] withdraw file', rmErr.message);
+  }
+  return { id: row.id, status: 'rejected', message: 'ההצעה בוטלה', what };
 }
 
 /** מה קרה להצעות: ממתינה, בוצעה, נדחתה (עם הסיבה), נכשלה או פגה. */

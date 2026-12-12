@@ -24,6 +24,8 @@
 | `get_case` | `id` | תיק, משימות פתוחות, מועדים קרובים, מספר מסמכים |
 | `list_deadlines` | `days` (1–365, ברירת מחדל 30), `caseId` | מועדים ומשימות פתוחות בחלון הזמן, ממוינים |
 | `list_docs` | `caseId` | שם, קטגוריה, תאריך וסוג של כל מסמך בתיק |
+| `list_tasks` | `q` (מילים מהמשימה, מהתיק או מהלקוח), `caseId`, `includeDone` | משימות, כולל באיחור ובלי תאריך (`list_deadlines` מחזיר רק מהיום והלאה) |
+| `list_proposals` | `caseId` | ההצעות של "המשרד" שעוד מחכות לאישור: `ref`, מה מוצע, לאיזה תיק ומתי. בלי תוכן ההצעה |
 
 ### הצעות (שלב 2)
 לכל הצעה יש `ref` (8–80 תווים) שהמשרד קובע. אותו `ref` פעמיים מחזיר את ההצעה הקיימת (`duplicate: true`), בזכות האינדקס הייחודי `ai_approvals_office_ref_uq`.
@@ -37,11 +39,16 @@
 | `propose_client` | `ref`, `name` (חובה), `type` (יחיד/חברה/עוסק מורשה), `phone`, `email`, `idNum` (5–9 ספרות), `address`, `notes`, `reason`; ולתיק באותו כרטיס: `caseTitle`, `caseType` (general/debt/litigation/contract), `court`, `caseNumber`, `opponent`, `caseNotes` | `create_client`, או `open_client_case` כשיש `caseTitle` |
 | `propose_case` | `ref`, `clientId` (לקוח קיים), `title`, `caseType`, `court`, `caseNumber`, `opponent`, `notes`, `reason` | `create_matter` |
 | `propose_case_status` | `ref`, `caseId`, `status` (active/urgent/pending/closed, כמו בטופס התיק), `trustNote`, `reason` | `update_case_status`. סגירה של תיק עם יתרת נאמנות נדחית בלי `trustNote` (מה נעשה ביתרה), כמו במסך התיק. אותו סטטוס פעמיים נדחה |
+| `propose_task_update` | `ref`, `taskId`, `done` (true/false), `due` (היום והלאה), `reason` | `update_task`. כמו סימון המשימה במסך (`done` עם `completedAt`) |
+| `propose_case_update` | `ref`, `caseId`, `stage` (מהשלבים של סוג התיק), `caseNumber`, `courtNumber`, `court`, `opponent`, `reason` | `update_case_details`, עם רישום ביומן התיק של מה היה ומה עכשיו. "סגור" הוא סטטוס ולא שלב, ונדחה |
+| `propose_client_update` | `ref`, `clientId`, `phone`, `email`, `reason` | `update_client_details`. מחזיר `samePhone` אם אותו טלפון רשום אצל לקוח אחר |
+| `withdraw_proposal` | `ref`, `reason` | לא הצעה: מבטל הצעה של "המשרד" שעוד מחכה, כמו "דחה" במסך האישורים |
 | `proposal_status` | `refs` (עד 50) | מחזיר סטטוס, סיבת דחייה ושגיאת החלה |
 
 - **תיוק:** הקובץ עולה ל־Storage של המשרד כבר בהצעה (`<office>/documents/…`), ושורת המסמך ב־`docs` נרשמת רק באישור. דחייה מוחקת את הקובץ. בכרטיס יש "פתח את הקובץ" לבדיקה לפני אישור.
 - **לקוח ותיק (11.12.2026):** ירין כותב לאורי בוואטסאפ "תפתח לקוח... ותיק...", ונוצר כרטיס אחד עם אישור אחד. המזהים של הלקוח והתיק נקבעים כבר בהצעה (נגזרים מה־`ref`) ומוחזרים ב־`clientId` / `caseId`, כך שהמשרד יכול להציע לתייק מסמכים לתיק עוד לפני שאושר. אם קיים לקוח עם אותו טלפון או ת"ז, ההצעה מחזירה `existingClient`, הכרטיס מזהיר, והאישור פותח את התיק אצל הלקוח הקיים (תיבת סימון "צור בכל זאת לקוח חדש" עוקפת). האישור אידמפוטנטי: לחיצה שנייה לא יוצרת כפילות.
 - **`approve_proposal` (`ref`), 11.12.2026, החלטת ירין:** ירין כותב לאורי "מאשר" בוואטסאפ, והגשר מבצע את ההצעה בעצמו, בדיוק כמו "אשר ובצע" (`applyOfficeProposal` ב-`office-bridge-core.ts`, אותם שדות ומונים). claim אטומי pending→approved, כתיבה דרך `saveOfficeDb` (בדיקת גרסה, כמו webhook-whatsapp), והדפדפן הפתוח ממזג בשמירה הבאה (`db-merge.js`). רק הצעות של "המשרד" מהסוגים: לקוח ותיק, לקוח, תיק, תיוק מסמך, משימה, מועד, יומן, סטטוס תיק (מ-11.12.2026: סגירה כמו `saveCase`, עם `closedAt`, הסבר על יתרת נאמנות ורישום ביומן התיק; פתיחה מחדש מנקה את `closedAt`). זו הכתיבה היחידה של הגשר ל-`app_data`.
+- **עדכונים וביטול, 12.12.2026, החלטת ירין:** `update_task`, `update_case_details` ו-`update_client_details` מתבצעים דרך `approve_proposal` כמו סטטוס תיק. מתעדכנים רק השדות שבטבלה, ורק לערך לא ריק: אי אפשר למחוק ערך. מה שהיה קודם נשמר בהצעה (`from`). מועדים שכבר ביומן, נאמנות, שכר טרחה, סכומים ומחיקות לא עוברים בגשר. `withdraw_proposal` נוגע רק בהצעות של "המשרד" במצב pending (אטומי), ומוחק את הקובץ שהועלה מראש להצעת תיוק. הצעה שבוצעה לא מתבטלת.
 - **"אשר ובצע את כולם":** כמה מסמכים מ"המשרד" לאותו תיק מקבלים כפתור אחד מעל הכרטיסים. כל מסמך עובר את אותו אישור בדיוק, אחד אחרי השני.
 - **תפוגה:** הצעה שלא טופלה פגה אחרי 30 יום (`ai-cron`, `reap`).
 - **לולאת הלמידה** של LexTrack לא לומדת מהצעות של "המשרד" (`learned_at` נקבע כבר בהכנסה).

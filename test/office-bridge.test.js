@@ -360,3 +360,134 @@ test('approve_proposal: סגירה, פתיחה מחדש ונאמנות, כמו s
   assert.throws(() => applyOfficeProposal(d, 'update_case_status', { caseId: 'cs-egged', status: 'gone' }), /סטטוס לא מוכר/);
   assert.throws(() => applyOfficeProposal(d, 'update_case_status', { caseId: 'nope', status: 'closed' }), /התיק לא נמצא/);
 });
+
+// ---------- עדכונים בהוראת ירין (12.12.2026): משימה, פרטי תיק, פרטי לקוח, ביטול הצעה ----------
+
+test('list_tasks: לפי מילים, תיק או לקוח. כולל באיחור ובלי תאריך, ובוצעו רק כשמבקשים', async () => {
+  const { runBridgeOp, parseBridgeRequest } = await load();
+  const d = db();
+  d.tasks.push({ id: 'tk-late', text: 'להגיש תגובה', due: '2026-11-30', caseId: 'cs-other', done: false }, { id: 'tk-nodate', text: 'להתקשר לבנק', caseId: '', done: false });
+  const run = (params) => runBridgeOp(d, parseBridgeRequest({ op: 'list_tasks', params }), TODAY);
+  assert.deepEqual(run({}).tasks.map((t) => t.id), ['tk-late', 'tk-1', 'tk-nodate']);
+  assert.equal(run({}).tasks[0].overdue, true);
+  assert.equal(run({}).tasks[1].overdue, false);
+  // מילים לא צמודות, ושם הלקוח של התיק
+  assert.deepEqual(run({ q: 'כוח לאון' }).tasks.map((t) => t.id), ['tk-1']);
+  assert.deepEqual(run({ q: 'דנה' }).tasks.map((t) => t.id), ['tk-late']);
+  assert.deepEqual(run({ caseId: 'cs-egged' }).tasks.map((t) => t.id), ['tk-1']);
+  assert.deepEqual(run({ caseId: 'cs-egged', includeDone: true }).tasks.map((t) => [t.id, t.done]), [['tk-1', false], ['tk-2', true]]);
+});
+
+test('propose_task_update: בוצעה, נדחתה, נפתחה מחדש. בקשה ריקה או כפולה נדחית', async () => {
+  const { buildProposal, applyOfficeProposal, parseBridgeRequest, OFFICE_APPLY_TYPES } = await load();
+  const d = db();
+  const build = (params) => buildProposal(d, parseBridgeRequest({ op: 'propose_task_update', params: { ref: 'office:task_update:1', ...params } }), TODAY);
+  const now = new Date('2026-12-12T09:00:00Z');
+  const t = d.tasks[0];
+
+  const later = build({ taskId: 'tk-1', due: '2026-12-15' });
+  assert.equal(later.actionType, 'update_task');
+  assert.ok(OFFICE_APPLY_TYPES.includes('update_task'));
+  assert.equal(later.caseId, 'cs-egged');
+  assert.deepEqual(later.payload.from, { done: false, due: '2026-12-05' });
+  assert.match(applyOfficeProposal(d, later.actionType, later.payload, now).message, /05\/12\/2026 ל-15\/12\/2026/);
+  assert.equal(t.due, '2026-12-15');
+  assert.equal(t.done, false);
+
+  const done = build({ taskId: 'tk-1', done: true });
+  assert.match(applyOfficeProposal(d, done.actionType, done.payload, now).message, /סומנה כבוצעה/);
+  assert.equal(t.done, true);
+  assert.equal(t.completedAt, now.toISOString());
+  assert.equal(t.due, '2026-12-15');
+  // פעם שנייה: לא משנה כלום
+  assert.match(applyOfficeProposal(d, done.actionType, done.payload, new Date()).message, /כבר במצב הזה/);
+  assert.equal(t.completedAt, now.toISOString());
+
+  assert.throws(() => build({ taskId: 'tk-1', done: true }), /כבר מסומנת כבוצעה/);
+  assert.throws(() => build({ taskId: 'tk-1', due: '2026-12-20' }), /לפתוח אותה מחדש/);
+  const again = build({ taskId: 'tk-1', done: false, due: '2026-12-20' });
+  applyOfficeProposal(d, again.actionType, again.payload, now);
+  assert.deepEqual([t.done, t.completedAt, t.due], [false, null, '2026-12-20']);
+
+  assert.throws(() => build({ taskId: 'tk-1' }), /צריך done או due/);
+  assert.throws(() => build({ taskId: 'tk-1', due: '2026-12-20' }), /כבר תאריך היעד/);
+  assert.throws(() => build({ taskId: 'tk-1', due: '2026-12-01' }), /כבר עבר/);
+  assert.throws(() => build({ taskId: 'nope', done: true }), /המשימה לא נמצאה/);
+  assert.throws(() => build({ taskId: 'tk-1', text: 'x' }), /לא מוכרים/);
+  assert.throws(() => applyOfficeProposal(d, 'update_task', { taskId: 'nope', done: true }), /המשימה לא נמצאה/);
+});
+
+test('propose_case_update: שלב לפי סוג התיק, ופרטים. "סגור" הוא לא שלב, ושום שדה אחר לא משתנה', async () => {
+  const { buildProposal, applyOfficeProposal, parseBridgeRequest } = await load();
+  const d = db();
+  const c = d.cases.find((x) => x.id === 'cs-egged');
+  Object.assign(c, { caseType: 'litigation', stage: 'כתב הגנה' });
+  const before = JSON.parse(JSON.stringify(c));
+  const build = (params) => buildProposal(d, parseBridgeRequest({ op: 'propose_case_update', params: { ref: 'office:case_update:1', caseId: 'cs-egged', ...params } }), TODAY);
+
+  // "גישור/פשרה" בלי רווחים נשמר כמו שהוא כתוב ב-LexTrack. ערכאה זהה לא נכנסת לשינויים
+  const pr = build({ stage: 'גישור/פשרה', court: before.court, courtNumber: '12345-01-27' });
+  assert.equal(pr.actionType, 'update_case_details');
+  assert.deepEqual(pr.payload.changes, { stage: 'גישור / פשרה', courtNumber: '12345-01-27' });
+  assert.deepEqual(pr.payload.from, { stage: 'כתב הגנה', courtNumber: '' });
+  const r = applyOfficeProposal(d, pr.actionType, pr.payload, new Date('2026-12-12T09:00:00Z'));
+  assert.match(r.message, /שלב מ"כתב הגנה" ל"גישור \/ פשרה"/);
+  assert.match(c.diary.at(-1).text, /בהוראת ירין בוואטסאפ/);
+  const { diary, ...rest } = c;
+  assert.deepEqual(rest, { ...before, stage: 'גישור / פשרה', courtNumber: '12345-01-27' });
+  assert.equal(diary.length, 1);
+  assert.equal(applyOfficeProposal(d, pr.actionType, pr.payload).message, 'הפרטים כבר רשומים כך בתיק');
+  assert.equal(c.diary.length, 1);
+
+  assert.throws(() => build({ stage: 'סגור' }), /משנים את הסטטוס/);
+  assert.throws(() => build({ stage: 'הוצאה לפועל' }), /השלבים: הכנת כתב טענות/);
+  assert.throws(() => build({}), /לפחות אחד/);
+  assert.throws(() => build({ courtNumber: '12345-01-27' }), /כבר רשומים/);
+  assert.throws(() => build({ status: 'closed' }), /לא מוכרים/);
+  // שדה שלא ברשימה (סכום, סטטוס, שכר טרחה) לא נכתב גם אם הגיע בתוך ההצעה, ושלב זר נדחה גם בביצוע
+  applyOfficeProposal(d, 'update_case_details', { caseId: 'cs-egged', changes: { opponent: 'x', amount: '1', status: 'closed', feePct: '1', court: 'שלום תל אביב' } });
+  assert.deepEqual([c.amount, c.status, c.feePct, c.court], [12500, 'active', undefined, 'שלום תל אביב']);
+  assert.throws(() => applyOfficeProposal(d, 'update_case_details', { caseId: 'cs-egged', changes: { stage: 'סגור' } }), /הסטטוס/);
+  assert.throws(() => applyOfficeProposal(d, 'update_case_details', { caseId: 'nope', changes: {} }), /התיק לא נמצא/);
+});
+
+test('propose_client_update: טלפון ומייל בלבד, עם מה שהיה קודם ואזהרה על אותו טלפון אצל לקוח אחר', async () => {
+  const { buildProposal, applyOfficeProposal, parseBridgeRequest } = await load();
+  const d = db();
+  const cl = d.clients[0];
+  const before = { ...cl };
+  const build = (params) => buildProposal(d, parseBridgeRequest({ op: 'propose_client_update', params: { ref: 'office:client_update:1', clientId: 'cl-leon', ...params } }), TODAY);
+  const pr = build({ phone: '050-0000009', email: 'new@example.test' });
+  assert.deepEqual(pr.payload.from, { phone: '050-0000001', email: 'leon@example.test' });
+  assert.equal(pr.created.samePhone, null);
+  assert.match(applyOfficeProposal(d, pr.actionType, pr.payload).message, /טלפון מ"050-0000001" ל"050-0000009"/);
+  assert.deepEqual(cl, { ...before, phone: '050-0000009', email: 'new@example.test' });
+  // אותו טלפון אצל דנה, בצורה אחרת: מותר, עם אזהרה
+  assert.deepEqual(build({ phone: '+972 50-0000002' }).created.samePhone, { id: 'cl-dana', name: 'דנה דוגמה' });
+  assert.throws(() => build({ phone: 'לא מספר' }), /phone לא תקין/);
+  assert.throws(() => build({ email: 'x@y' }), /email לא תקין/);
+  assert.throws(() => build({}), /צריך phone או email/);
+  assert.throws(() => build({ email: 'new@example.test' }), /כבר רשומים/);
+  assert.throws(() => build({ idNum: '123456782' }), /לא מוכרים/);
+  applyOfficeProposal(d, 'update_client_details', { clientId: 'cl-leon', changes: { idNum: '1', name: 'x', notes: 'x' } });
+  assert.deepEqual([cl.idNum, cl.name, cl.notes], [before.idNum, before.name, before.notes]);
+});
+
+test('list_proposals / withdraw_proposal: בלי תוכן ההצעה, והסיבה כתובה כמו שירין אמר', async () => {
+  const { pendingView, parseWithdraw, parseListProposals, parseBridgeRequest, runBridgeOp, BridgeInputError } = await load();
+  const rows = [
+    { action_type: 'create_deadline', action_label: '"המשרד": מועד 21/12/2026: הגשת תגובה', matter_id: 'cs-egged', requested_at: '2026-12-11T10:00:00Z', proposed_payload: { _ref: 'office:deadline:1', notes: 'סודי' } },
+    { action_type: 'open_client_case', action_label: null, matter_id: null, requested_at: '2026-12-11T09:00:00Z', proposed_payload: { _ref: 'office:client:1', client: { idNum: '000000018' } } },
+    { action_type: 'create_task', action_label: 'ישן', matter_id: null, requested_at: '2026-12-01T09:00:00Z', proposed_payload: {} },
+  ];
+  const view = pendingView(rows, db());
+  assert.deepEqual(view[0], { ref: 'office:deadline:1', what: 'מועד 21/12/2026: הגשת תגובה', type: 'create_deadline', caseId: 'cs-egged', caseName: 'אגד', requestedAt: '2026-12-11T10:00:00Z' });
+  assert.equal(view.length, 2);
+  assert.ok(!JSON.stringify(view).includes('000000018') && !JSON.stringify(view).includes('סודי'));
+  const req = (op, params) => parseBridgeRequest({ op, params });
+  assert.deepEqual(parseWithdraw(req('withdraw_proposal', { ref: 'office:deadline:1', reason: 'המסמך לא אמיתי' })), { ref: 'office:deadline:1', reason: 'בוטל בוואטסאפ בהוראת ירין: המסמך לא אמיתי' });
+  assert.equal(parseWithdraw(req('withdraw_proposal', { ref: 'office:deadline:1' })).reason, 'בוטל בוואטסאפ בהוראת ירין');
+  assert.throws(() => parseWithdraw(req('withdraw_proposal', {})), BridgeInputError);
+  assert.equal(parseListProposals(req('list_proposals', {})).caseId, '');
+  for (const op of ['list_proposals', 'withdraw_proposal']) assert.throws(() => runBridgeOp(db(), req(op, {}), TODAY), BridgeInputError);
+});

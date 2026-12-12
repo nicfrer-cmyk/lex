@@ -859,6 +859,19 @@ function aiCreateMatter(p) {
   return c;
 }
 
+/** מעדכן רק שדות מהרשימה, רק בערך לא ריק ששונה ממה שרשום. מחזיר תיאור של מה שהשתנה ('' אם כלום). */
+function aiApplyFields(target, labels, want) {
+  const out = [];
+  Object.keys(labels).forEach(k => {
+    const to = typeof want[k] === 'string' ? want[k].trim() : '';
+    const from = typeof target[k] === 'string' ? target[k] : '';
+    if (!to || to === from) return;
+    target[k] = to;
+    out.push(from ? `${labels[k]} מ"${from}" ל"${to}"` : `${labels[k]}: "${to}"`);
+  });
+  return out.join(', ');
+}
+
 async function aiApplyApproval(a) {
   const p = a.edited_payload || a.proposed_payload || {};
   const type = a.action_type;
@@ -933,6 +946,46 @@ async function aiApplyApproval(a) {
       if (typeof renderCases === 'function' && currentPanel === 'cases') renderCases();
       if (currentPanel === 'case-detail' && typeof reopenCaseDetailKeepingTab === 'function') reopenCaseDetailKeepingTab(c.id);
       return { message: to === 'closed' ? 'התיק נסגר' : `התיק עבר למצב "${STATUS_HE[to]}"` };
+    }
+
+    // עדכונים בהוראת ירין ("המשרד"). אותה תוצאה כמו applyOfficeProposal בגשר (office-bridge-core.ts): בדרך כלל
+    // הגשר כבר ביצע אותם בעצמו, ולכאן מגיעה רק הצעה שנשארה במסך.
+    case 'update_task': {
+      const t = db.tasks.find(x => x.id === p.taskId);
+      if (!t) throw new Error('המשימה לא נמצאה');
+      if (typeof p.done === 'boolean' && p.done !== !!t.done) {
+        t.done = p.done;
+        t.completedAt = p.done ? new Date().toISOString() : null;
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(String(p.due || ''))) t.due = p.due;
+      saveDB();
+      if (typeof renderTasks === 'function' && currentPanel === 'tasks') renderTasks();
+      return { message: 'המשימה עודכנה' };
+    }
+
+    case 'update_case_details': {
+      const c = db.cases.find(x => x.id === p.caseId);
+      if (!c) throw new Error('התיק לא נמצא');
+      const want = p.changes || {};
+      // "סגור" הוא סטטוס, עם הכללים שלו (יתרת נאמנות), ולא שלב שמשנים מכאן
+      if (want.stage && (want.stage === 'סגור' || !getCaseStages(c).includes(want.stage))) throw new Error('השלב לא מתאים לסוג התיק');
+      const text = aiApplyFields(c, { stage: 'שלב', number: 'מספר תיק', courtNumber: 'מס\' תיק בביהמ"ש / הוצל"פ', court: 'ערכאה', debtorName: 'צד שכנגד' }, want);
+      if (!text) return { message: 'הפרטים כבר רשומים כך בתיק' };
+      if (!c.diary) c.diary = [];
+      c.diary.push({ text: `עודכן בהוראת ירין ("המשרד"): ${text}`, date: new Date().toLocaleString('he-IL') });
+      saveDB();
+      if (typeof renderCases === 'function' && currentPanel === 'cases') renderCases();
+      if (currentPanel === 'case-detail' && typeof reopenCaseDetailKeepingTab === 'function') reopenCaseDetailKeepingTab(c.id);
+      return { message: 'פרטי התיק עודכנו' };
+    }
+
+    case 'update_client_details': {
+      const cl = db.clients.find(x => x.id === p.clientId);
+      if (!cl) throw new Error('הלקוח לא נמצא');
+      if (!aiApplyFields(cl, { phone: 'טלפון', email: 'מייל' }, p.changes || {})) return { message: 'הפרטים כבר רשומים כך אצל הלקוח' };
+      saveDB();
+      if (typeof renderClients === 'function' && currentPanel === 'clients') renderClients();
+      return { message: 'פרטי הלקוח עודכנו' };
     }
 
     case 'open_client_case': {
