@@ -15,7 +15,9 @@ import type { CrmDb, CrmCase, CrmClient } from './db.ts';
 
 // client_details: כרטיס לקוח מלא (כולל ת"ז, כתובת והערות). במשרד רק אורי, ורק בפקודה של ירין מהמספר האישי שלו.
 // list_tasks: משימות לפי טקסט או תיק, כולל באיחור ובלי תאריך (list_deadlines מחזיר רק מהיום והלאה).
-export const READ_OPS = ['find_clients', 'find_cases', 'get_case', 'list_deadlines', 'list_docs', 'list_tasks', 'client_details'] as const;
+// find_docs: מסמך לפי שם בכל התיקים. get_file: הקובץ עצמו (12.12.2026, החלטת ירין), כדי שאורי יערוך Word ויחזיר לו. קריאה בלבד;
+// במשרד שתי הפעולות פתוחות רק לאורי, ורק בפקודה של ירין מהמספר האישי שלו.
+export const READ_OPS = ['find_clients', 'find_cases', 'get_case', 'list_deadlines', 'list_docs', 'list_tasks', 'client_details', 'find_docs', 'get_file'] as const;
 // propose_case_status: שינוי סטטוס תיק (פעיל/דחוף/ממתין/סגור) בהוראה של ירין (החלטה 11.12.2026). לא מחיקה.
 export const PROPOSE_OPS = ['propose_task', 'propose_deadline', 'propose_diary', 'propose_file', 'propose_client', 'propose_case', 'propose_case_status', 'propose_task_update', 'propose_case_update', 'propose_client_update'] as const;
 // propose_*_update (12.12.2026, החלטת ירין): משימה (בוצעה/תאריך יעד), פרטי תיק (שלב, מספרים, ערכאה, צד שכנגד) וטלפון/מייל של לקוח.
@@ -70,6 +72,8 @@ export function parseBridgeRequest(body: unknown): BridgeRequest {
     get_case: ['id'],
     list_deadlines: ['days', 'caseId'],
     list_docs: ['caseId'],
+    find_docs: ['q', 'wordOnly'],
+    get_file: ['docId'],
     list_tasks: ['q', 'caseId', 'includeDone'],
     propose_task: ['ref', 'text', 'due', 'caseId', 'priority', 'notes', 'reason'],
     propose_deadline: ['ref', 'title', 'date', 'time', 'caseId', 'notes', 'reason'],
@@ -145,7 +149,8 @@ export function runBridgeOp(db: CrmDb, req: BridgeRequest, today: string): unkno
     case 'approve_proposal':
     case 'list_proposals':
     case 'withdraw_proposal':
-      throw new BridgeInputError('פעולת הצעה לא רצה כאן (buildProposal / parseStatusRefs)');
+    case 'get_file':
+      throw new BridgeInputError('הפעולה הזו לא רצה כאן (index.ts)');
     case 'find_clients': {
       const q = str(p.q, MAX_Q, 'q', true);
       // טלפון בכל צורה: 050-1234567, 0501234567, 972501234567
@@ -211,6 +216,25 @@ export function runBridgeOp(db: CrmDb, req: BridgeRequest, today: string): unkno
       const docs = db.docs.filter((d) => d.caseId === caseId).map((d) => ({ id: d.id, name: d.name, category: d.cat || null, date: d.date || null, ext: d.ext || null }));
       return { docs };
     }
+    case 'find_docs': {
+      // כל מילה בנפרד, בשם המסמך, בשם התיק או בשם הלקוח: "ייפוי כוח אושר" מוצא גם כשהסדר אחר
+      const words = norm(str(p.q, MAX_Q, 'q', true)).split(' ').filter(Boolean);
+      const wordOnly = bool(p.wordOnly, false, 'wordOnly');
+      if (!words.length) throw new BridgeInputError('חסר q');
+      const all = db.docs
+        .filter((d) => !wordOnly || fileExtOf(d) === 'docx')
+        .map((d) => {
+          const k = db.cases.find((x) => x.id === d.caseId);
+          const client = k ? db.clients.find((x) => x.id === k.client) : undefined;
+          const name = norm(`${d.name} ${d.origName ?? ''}`);
+          const hay = `${name} ${norm(`${k?.name ?? ''} ${client?.name ?? ''}`)}`;
+          const inName = words.filter((w) => name.includes(w)).length;
+          return { inName, hit: inName > 0 && words.every((w) => hay.includes(w)), view: { id: d.id, name: d.name, file: fileExtOf(d) || null, category: d.cat || null, date: d.date || null, caseId: d.caseId || null, caseName: k?.name ?? null, client: client?.name ?? null } };
+        })
+        .filter((x) => x.hit)
+        .sort((a, b) => b.inName - a.inName);
+      return { docs: all.slice(0, MAX_RESULTS).map((x) => x.view), total: all.length };
+    }
     case 'list_tasks': {
       const words = norm(str(p.q, MAX_Q, 'q')).split(' ').filter(Boolean);
       const caseId = str(p.caseId, 64, 'caseId');
@@ -229,6 +253,37 @@ export function runBridgeOp(db: CrmDb, req: BridgeRequest, today: string): unkno
       return { tasks: all.slice(0, MAX_TASKS), total: all.length };
     }
   }
+}
+
+/** סוג הקובץ האמיתי. השדה ext במסמך הוא רק קבוצה ("doc" הוא גם docx וגם doc הישן), ולכן לפי השם המקורי. */
+function fileExtOf(d: { origName?: unknown; name?: unknown; ext?: unknown }): string {
+  for (const n of [d.origName, d.name]) {
+    const m = /\.([a-z0-9]{2,5})$/i.exec(String(n ?? '').trim());
+    if (m && FILE_EXT_MIME[m[1].toLowerCase()]) return m[1].toLowerCase();
+  }
+  const ext = String(d.ext ?? '').toLowerCase();
+  return ext === 'pdf' ? 'pdf' : '';
+}
+const FILE_EXT_MIME: Record<string, string> = {
+  pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  doc: 'application/msword',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+};
+
+/** get_file: איזה קובץ להוריד. הנתיב נבדק מול המשרד של הגשר, ולא יוצא בתשובה. */
+export function fileToSend(db: CrmDb, req: BridgeRequest, officeId: string) {
+  const id = str(req.params.docId, 64, 'docId', true);
+  const d = db.docs.find((x) => x.id === id);
+  if (!d) throw new BridgeInputError('המסמך לא נמצא');
+  const path = String(d.filePath ?? '').replace(/\\/g, '/');
+  if (!path) throw new BridgeInputError('למסמך הזה אין קובץ ב-LexTrack');
+  if (!path.startsWith(`${officeId}/`) || path.split('/').includes('..')) throw new BridgeInputError('נתיב הקובץ לא תקין');
+  const k = db.cases.find((x) => x.id === d.caseId);
+  const ext = fileExtOf(d);
+  return { path, view: { id: d.id, name: d.name, ext: ext || null, mime: FILE_EXT_MIME[ext] ?? 'application/octet-stream', category: d.cat || null, date: d.date || null, caseId: d.caseId || null, caseName: k?.name ?? null } };
 }
 
 function addDays(iso: string, days: number): string {

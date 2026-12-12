@@ -19,7 +19,7 @@ import { admin, loadOfficeDb, saveOfficeDb } from '../_shared/db.ts';
 import { timingSafeEqual } from '../_shared/crypto.ts';
 import { audit } from '../_shared/audit.ts';
 import { todayISO } from '../_shared/security.ts';
-import { applyOfficeProposal, BridgeInputError, buildProposal, isProposeOp, OFFICE_APPLY_TYPES, parseBridgeRequest, parseListProposals, parseStatusRefs, parseWithdraw, pendingView, runBridgeOp, type ApplyResult, type PendingRow, type Proposal } from '../_shared/office-bridge-core.ts';
+import { applyOfficeProposal, BridgeInputError, buildProposal, fileToSend, isProposeOp, MAX_FILE_BYTES, OFFICE_APPLY_TYPES, parseBridgeRequest, parseListProposals, parseStatusRefs, parseWithdraw, pendingView, runBridgeOp, type ApplyResult, type PendingRow, type Proposal } from '../_shared/office-bridge-core.ts';
 
 const SECRET = Deno.env.get('OFFICE_BRIDGE_SECRET') || '';
 const OFFICE_ID = Deno.env.get('OFFICE_BRIDGE_OFFICE_ID') || '';
@@ -98,6 +98,15 @@ Deno.serve(async (req) => {
       await audit(sb, { officeId: OFFICE_ID, actorType: 'webhook', actorId: 'ashwal-office', action: `office_bridge.${request.op}`, entityType: 'ai_approval', entityId: result.id, after: { duplicate: result.duplicate } });
       return reply({ ok: true, op: request.op, result });
     }
+    if (request.op === 'get_file') {
+      const { path, view } = fileToSend(db, request, OFFICE_ID);
+      const { data: blob, error } = await sb.storage.from(BUCKET).download(path);
+      if (error || !blob) throw new BridgeInputError('הקובץ לא נמצא באחסון של LexTrack');
+      if (blob.size > MAX_FILE_BYTES) throw new BridgeInputError('הקובץ גדול מ-10MB');
+      const result = { ...view, size: blob.size, contentBase64: toBase64(new Uint8Array(await blob.arrayBuffer())) };
+      await audit(sb, { officeId: OFFICE_ID, actorType: 'webhook', actorId: 'ashwal-office', action: 'office_bridge.get_file', entityType: 'document', entityId: view.id, after: { bytes: blob.size, via: 'whatsapp_owner' } });
+      return reply({ ok: true, op: request.op, result });
+    }
     const result = runBridgeOp(db, request, todayISO());
     const count = Object.values(result as Record<string, unknown>).find(Array.isArray)?.length ?? ((result as { case?: unknown }).case ? 1 : 0);
     await audit(sb, { officeId: OFFICE_ID, actorType: 'webhook', actorId: 'ashwal-office', action: `office_bridge.${request.op}`, after: { count } });
@@ -108,6 +117,13 @@ Deno.serve(async (req) => {
     return reply({ error: 'internal' }, 500);
   }
 });
+
+/** בחלקים: String.fromCharCode על כל הקובץ בבת אחת חורג ממגבלת הארגומנטים. */
+function toBase64(bytes: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
 
 type Admin = ReturnType<typeof admin>;
 

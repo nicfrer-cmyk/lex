@@ -491,3 +491,41 @@ test('list_proposals / withdraw_proposal: בלי תוכן ההצעה, והסיב
   assert.equal(parseListProposals(req('list_proposals', {})).caseId, '');
   for (const op of ['list_proposals', 'withdraw_proposal']) assert.throws(() => runBridgeOp(db(), req(op, {}), TODAY), BridgeInputError);
 });
+
+test('find_docs: לפי שם בכל התיקים, ורק Word כשמבקשים', async () => {
+  const { parseBridgeRequest, runBridgeOp, BridgeInputError } = await load();
+  const d = db();
+  d.docs = [
+    { id: 'a', name: 'ייפוי כוח אושר תיק חדש', origName: 'ייפוי כוח.docx', ext: 'doc', caseId: 'cs-other', filePath: 'o/documents/a' },
+    { id: 'b', name: 'ייפוי כוח חתום.pdf', ext: 'pdf', caseId: 'cs-egged', filePath: 'o/documents/b' },
+    { id: 'c', name: 'ייפוי כוח ישן', origName: 'x.doc', ext: 'doc', caseId: 'cs-egged', filePath: 'o/documents/c' },
+    { id: 'd', name: 'כתב הגנה', origName: 'h.docx', ext: 'doc', caseId: 'cs-egged', filePath: 'o/documents/d' },
+  ];
+  const run = (params) => runBridgeOp(d, parseBridgeRequest({ op: 'find_docs', params }), TODAY);
+  assert.deepEqual(run({ q: 'ייפוי כוח' }).docs.map((x) => x.id), ['a', 'b', 'c']);
+  assert.deepEqual(run({ q: 'ייפוי כוח', wordOnly: true }).docs.map((x) => x.id), ['a']);
+  assert.deepEqual(run({ q: 'ייפוי כוח לאון' }).docs.map((x) => x.id), ['b', 'c']); // לאון הוא הלקוח בתיק
+  assert.deepEqual(run({ q: 'לאון' }).docs, []); // רק שם הלקוח, בלי התאמה בשם המסמך
+  assert.ok(!JSON.stringify(run({ q: 'ייפוי כוח' })).includes('o/documents'));
+  assert.throws(() => run({ q: ' - ' }), BridgeInputError);
+});
+
+test('get_file: רק קובץ של המשרד, והנתיב לא יוצא', async () => {
+  const { parseBridgeRequest, fileToSend, BridgeInputError } = await load();
+  const OFFICE = '11111111-1111-4111-8111-111111111111';
+  const d = db();
+  d.docs = [
+    { id: 'ok', name: 'ייפוי כוח', origName: 'poa.docx', ext: 'doc', caseId: 'cs-egged', filePath: `${OFFICE}/documents/x` },
+    { id: 'other', name: 'זר', filePath: '22222222-2222-4222-8222-222222222222/documents/x' },
+    { id: 'up', name: 'זר', filePath: `${OFFICE}/../2222/x` },
+    { id: 'none', name: 'בלי קובץ' },
+  ];
+  const run = (docId) => fileToSend(d, parseBridgeRequest({ op: 'get_file', params: { docId } }), OFFICE);
+  const r = run('ok');
+  assert.equal(r.path, `${OFFICE}/documents/x`);
+  assert.equal(r.view.ext, 'docx');
+  assert.equal(r.view.caseName, 'אגד');
+  assert.ok(!JSON.stringify(r.view).includes(OFFICE));
+  for (const id of ['other', 'up', 'none', 'missing', '']) assert.throws(() => run(id), BridgeInputError, id);
+  assert.throws(() => parseBridgeRequest({ op: 'get_file', params: { docId: 'ok', path: 'x' } }), BridgeInputError);
+});
